@@ -1,0 +1,698 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `markitdown_rattle` 0.1.0 — the blazing-fast, formally verified,
+//! zero-Python replacement for Microsoft `markitdown` in pure Rattle:
+//! one static x86-64 ELF binary compiled by Anthropic's Rattle compiler
+//! and machine-checked by AnTT.
+//!
+//! Converts .docx / .xlsx / .pptx / .html / .csv / .tsv / .json / .pdf to
+//! crisp GFM Markdown. Security: zip bombs (ratio > 100x or > 64 MB) and
+//! XXE / DOCTYPE / entity-expansion XML are REJECTED via the proved guards
+//! in `markitdown_rattle_core`.
+
+#![targets("x86_64-linux")]
+
+mod csv_json;
+mod deflate;
+mod docx;
+mod html;
+mod pdf;
+mod pptx;
+mod util;
+mod xlsx;
+mod xml;
+mod zip;
+
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::string::String;
+use std::time::Instant;
+use std::vec::Vec;
+
+use crate::util::{
+    eq_bytes, eq_ignore_ascii_case, push_bytes, push_u32, push_u64, slice_from, starts_with,
+    usize_max,
+};
+use crate::zip::{zip_extract, zip_find_entry, ZipEntry};
+
+/// Hard budgets: entry count and total uncompressed bytes (64 MB cap).
+const MAX_ZIP_ENTRIES: u32 = 1024;
+const MAX_UNCOMPRESSED: u64 = 64_000_000;
+
+// Conversion status codes.
+const STATUS_OK: u32 = 0;
+const STATUS_UNSUPPORTED: u32 = 1;
+const STATUS_ZIP_BOMB: u32 = 2;
+const STATUS_UNSAFE_XML: u32 = 3;
+const STATUS_MISSING_PART: u32 = 4;
+const STATUS_READ_ERROR: u32 = 5;
+
+// File-kind codes from the extension.
+const KIND_OTHER: u32 = 0;
+const KIND_DOCX: u32 = 1;
+const KIND_XLSX: u32 = 2;
+const KIND_PPTX: u32 = 3;
+const KIND_HTML: u32 = 4;
+const KIND_CSV: u32 = 5;
+const KIND_TSV: u32 = 6;
+const KIND_JSON: u32 = 7;
+const KIND_PDF: u32 = 8;
+
+#[partial]
+#[unconfined]
+fn print_help() {
+    let msg = b"markitdown_rattle 0.1.0 - blazing-fast, formally verified, zero-Python markitdown replacement (Rattle + AnTT)
+
+USAGE:
+  markitdown_rattle <FILE> [-o OUTPUT.md] [--bench N]
+  markitdown_rattle --batch <DIR>
+
+SUPPORTED FORMATS:
+  .docx  Word document   -> Markdown (headings, bold/italic, bullets, tables)
+  .xlsx  Excel workbook  -> aligned GFM tables (shared strings + sheet1)
+  .pptx  PowerPoint      -> '## Slide N' + titles + bullets
+  .html  / .htm          -> Markdown (links, lists, code, tables; strips script/style)
+  .csv   / .tsv          -> RFC 4180 quoted -> aligned GFM tables
+  .json                  -> structured Markdown summary
+  .pdf                   -> text-layer extractor (Tj / TJ, FlateDecode)
+
+SECURITY (AnTT-proved guards in markitdown_rattle_core):
+  * zip bombs rejected: expansion ratio > 100x or > 64 MB
+  * XXE rejected: <!DOCTYPE ...> / <!ENTITY ...> / billion-laughs XML
+  * DEFLATE window, EOCD, local-header, entry-count, CSV-cell, PDF bounds
+
+OPTIONS:
+  -o, --output <FILE>    write Markdown to FILE instead of stdout
+      --batch <DIR>      convert every supported document in DIR
+      --bench <N>        time N conversions and report us/conversion
+  -h, --help             show this help
+  -V, --version          show version
+";
+    let mut out = io::stdout();
+    let _ = out.write_all(msg);
+}
+
+/// Lowercase file extension of `name` (after the last '.'), or empty.
+#[partial]
+fn extension_of(name: &[u8]) -> Vec<u8> {
+    let n = name.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut i = n.saturating_sub(1);
+    while i > 0 {
+        if i >= name.len() {
+            break;
+        }
+        if name[i] == b'.' {
+            let start = if i.saturating_add(1) < n { i.saturating_add(1) } else { n };
+            return name.split_at(start).1.to_vec();
+        }
+        if name[i] == b'/' {
+            break;
+        }
+        i = i.saturating_sub(1);
+    }
+    Vec::new()
+}
+
+/// Classify a filename into a KIND_* code by extension.
+#[partial]
+fn classify_ext(name: &[u8]) -> u32 {
+    let ext = extension_of(name);
+    if eq_ignore_ascii_case(ext.as_slice(), b"docx") {
+        return KIND_DOCX;
+    }
+    if eq_ignore_ascii_case(ext.as_slice(), b"xlsx") {
+        return KIND_XLSX;
+    }
+    if eq_ignore_ascii_case(ext.as_slice(), b"pptx") {
+        return KIND_PPTX;
+    }
+    if eq_ignore_ascii_case(ext.as_slice(), b"html") || eq_ignore_ascii_case(ext.as_slice(), b"htm")
+    {
+        return KIND_HTML;
+    }
+    if eq_ignore_ascii_case(ext.as_slice(), b"csv") {
+        return KIND_CSV;
+    }
+    if eq_ignore_ascii_case(ext.as_slice(), b"tsv") {
+        return KIND_TSV;
+    }
+    if eq_ignore_ascii_case(ext.as_slice(), b"json") {
+        return KIND_JSON;
+    }
+    if eq_ignore_ascii_case(ext.as_slice(), b"pdf") {
+        return KIND_PDF;
+    }
+    KIND_OTHER
+}
+
+/// True if any entry was rejected by the zip-bomb guard.
+#[partial]
+fn entries_have_bomb(entries: &[ZipEntry]) -> bool {
+    let mut i: usize = 0;
+    while i < entries.len() {
+        if entries[i].bomb {
+            return true;
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// True if the name matches `ppt/slides/slide` + digits + `.xml`.
+#[partial]
+fn is_sheet_name(name: &[u8]) -> bool {
+    starts_with(name, b"xl/worksheets/sheet") && name.len() > 18
+}
+
+/// Convert in-memory bytes of a KIND_* file to Markdown.
+/// Returns (markdown_bytes, status). Status != 0 => rejected/error.
+#[partial]
+fn convert_data(data: &[u8], kind: u32) -> (Vec<u8>, u32) {
+    if kind == KIND_DOCX {
+        let entries = zip_extract(data, MAX_ZIP_ENTRIES, MAX_UNCOMPRESSED);
+        if entries_have_bomb(entries.as_slice()) {
+            return (Vec::new(), STATUS_ZIP_BOMB);
+        }
+        let doc_idx = zip_find_entry(entries.as_slice(), b"word/document.xml");
+        if doc_idx == usize_max() {
+            return (Vec::new(), STATUS_MISSING_PART);
+        }
+        if entries.len() == 0 {
+            return (Vec::new(), STATUS_MISSING_PART);
+        }
+        if doc_idx >= entries.len() {
+            return (Vec::new(), STATUS_MISSING_PART);
+        }
+        let doc = entries[doc_idx].data.as_slice();
+        if !xml::xml_is_safe(doc) {
+            return (Vec::new(), STATUS_UNSAFE_XML);
+        }
+        return (docx::docx_to_markdown(doc), STATUS_OK);
+    }
+    if kind == KIND_XLSX {
+        let entries = zip_extract(data, MAX_ZIP_ENTRIES, MAX_UNCOMPRESSED);
+        if entries_have_bomb(entries.as_slice()) {
+            return (Vec::new(), STATUS_ZIP_BOMB);
+        }
+        let ss_idx = zip_find_entry(entries.as_slice(), b"xl/sharedStrings.xml");
+        let shared: Vec<u8> = if ss_idx < entries.len() {
+            entries[ss_idx].data.clone()
+        } else {
+            Vec::new()
+        };
+        // Locate sheet1, else the first worksheet.
+        let mut sheet_idx = zip_find_entry(entries.as_slice(), b"xl/worksheets/sheet1.xml");
+        if sheet_idx == usize_max() {
+            let mut i: usize = 0;
+            while i < entries.len() && sheet_idx == usize_max() {
+                if is_sheet_name(entries[i].name.as_slice()) {
+                    sheet_idx = i;
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        if sheet_idx == usize_max() {
+            return (Vec::new(), STATUS_MISSING_PART);
+        }
+        if sheet_idx >= entries.len() {
+            return (Vec::new(), STATUS_MISSING_PART);
+        }
+        if !xml::xml_is_safe(entries[sheet_idx].data.as_slice()) {
+            return (Vec::new(), STATUS_UNSAFE_XML);
+        }
+        let md = xlsx::xlsx_to_markdown(shared.as_slice(), entries[sheet_idx].data.as_slice());
+        return (md, STATUS_OK);
+    }
+    if kind == KIND_PPTX {
+        let entries = zip_extract(data, MAX_ZIP_ENTRIES, MAX_UNCOMPRESSED);
+        if entries_have_bomb(entries.as_slice()) {
+            return (Vec::new(), STATUS_ZIP_BOMB);
+        }
+        return (pptx::pptx_to_markdown(entries.as_slice()), STATUS_OK);
+    }
+    if kind == KIND_HTML {
+        return (html::html_to_markdown(data), STATUS_OK);
+    }
+    if kind == KIND_CSV {
+        return (csv_json::csv_to_markdown(data.to_vec(), b',').into_bytes(), STATUS_OK);
+    }
+    if kind == KIND_TSV {
+        return (csv_json::csv_to_markdown(data.to_vec(), b'\t').into_bytes(), STATUS_OK);
+    }
+    if kind == KIND_JSON {
+        return (csv_json::json_to_markdown(data.to_vec()).into_bytes(), STATUS_OK);
+    }
+    if kind == KIND_PDF {
+        return (pdf::pdf_to_markdown(data.to_vec()).into_bytes(), STATUS_OK);
+    }
+    (Vec::new(), STATUS_UNSUPPORTED)
+}
+
+/// Human-readable one-line reason for a nonzero status.
+#[partial]
+fn status_reason(status: u32) -> Vec<u8> {
+    if status == STATUS_ZIP_BOMB {
+        return b"security: zip bomb rejected (expansion ratio > 100x or > 64 MB)".to_vec();
+    }
+    if status == STATUS_UNSAFE_XML {
+        return b"security: XXE rejected (<!DOCTYPE / <!ENTITY / entity expansion)".to_vec();
+    }
+    if status == STATUS_MISSING_PART {
+        return b"error: expected document part missing from archive".to_vec();
+    }
+    if status == STATUS_UNSUPPORTED {
+        return b"error: unsupported file type".to_vec();
+    }
+    b"error: conversion failed".to_vec()
+}
+
+/// Convert one file on disk. Returns (markdown, status).
+#[partial]
+#[unconfined]
+fn convert_file(path: &[u8]) -> (Vec<u8>, u32) {
+    let name = path.to_vec();
+    let kind = classify_ext(name.as_slice());
+    if kind == KIND_OTHER {
+        return (Vec::new(), STATUS_UNSUPPORTED);
+    }
+    match String::from_utf8(name) {
+        Ok(ps) => match fs::read(ps) {
+            Ok(bytes) => convert_data(bytes.as_slice(), kind),
+            Err(_) => (Vec::new(), STATUS_READ_ERROR),
+        },
+        Err(_) => (Vec::new(), STATUS_READ_ERROR),
+    }
+}
+
+/// Emit a per-file section header for batch/benchmark output.
+#[partial]
+fn emit_section_header(out: &mut Vec<u8>, name: &[u8]) {
+    push_bytes(out, b"==== ");
+    push_bytes(out, name);
+    push_bytes(out, b" ====\n");
+}
+
+#[partial]
+#[unconfined]
+fn main() -> ExitCode {
+    let mut argv: Vec<Vec<u8>> = Vec::new();
+    let mut it = env::args();
+    while let Some(b) = it.next_bytes() {
+        argv.push(b.to_vec());
+    }
+
+    let mut input_path: Option<Vec<u8>> = None;
+    let mut output_override: Option<Vec<u8>> = None;
+    let mut batch_dir: Option<Vec<u8>> = None;
+    let mut bench_iters: u32 = 0;
+
+    let mut i: usize = 1;
+    while i < argv.len() {
+        let arg = argv[i].as_slice();
+        if eq_bytes(arg, b"-h") || eq_bytes(arg, b"--help") {
+            print_help();
+            return ExitCode::SUCCESS;
+        } else if eq_bytes(arg, b"-V") || eq_bytes(arg, b"--version") {
+            let mut out = io::stdout();
+            let _ = out.write_all(b"markitdown_rattle 0.1.0 (Rattle + AnTT verified static ELF)\n");
+            return ExitCode::SUCCESS;
+        } else if (eq_bytes(arg, b"-o") || eq_bytes(arg, b"--output")) && i + 1 < argv.len() {
+            i = i + 1;
+            output_override = Some(argv[i].clone());
+        } else if eq_bytes(arg, b"--batch") && i + 1 < argv.len() {
+            i = i + 1;
+            batch_dir = Some(argv[i].clone());
+        } else if eq_bytes(arg, b"--bench") {
+            if i + 1 < argv.len() {
+                let n = util::parse_u32_prefix(argv[i + 1].as_slice());
+                bench_iters = if n > 0 { n } else { 1 };
+                i = i + 1;
+            } else {
+                bench_iters = 1;
+            }
+        } else if arg.len() > 0 && arg[0] != b'-' {
+            input_path = Some(argv[i].clone());
+        }
+        i = i + 1;
+    }
+
+    // --batch mode.
+    match batch_dir {
+        Option::Some(ref d) => {
+            let dir_path = d.clone();
+            let rc = run_batch(dir_path.as_slice());
+            return rc;
+        }
+        Option::None => {}
+    }
+
+    match input_path {
+        Option::None => {
+            print_help();
+            return ExitCode::FAILURE;
+        }
+        Option::Some(ref p) => {}
+    }
+
+    let path: Vec<u8> = match input_path {
+        Option::Some(ref p) => p.clone(),
+        Option::None => Vec::new(),
+    };
+
+    // --bench mode: time N full conversions of the input file.
+    if bench_iters > 0 {
+        let start = Instant::now();
+        let mut k: u32 = 0;
+        let mut last_bytes: usize = 0;
+        let mut last_status: u32 = STATUS_OK;
+        while k < bench_iters {
+            let (md, st) = convert_file(path.as_slice());
+            last_bytes = md.len();
+            last_status = st;
+            k = k + 1;
+        }
+        let nanos_val = start.elapsed().as_nanos();
+        let max_u64: u128 = 18446744073709551615;
+        let elapsed_ns: u64 = if nanos_val < max_u64 { nanos_val as u64 } else { 18446744073709551615 };
+        let us_x10: u64 = (elapsed_ns / 100) / (bench_iters as u64).saturating_add(1) - if (elapsed_ns / 100) % (bench_iters as u64).saturating_add(1) == 0 { 0 } else { 0 };
+        let per = if bench_iters as u64 > 0 { elapsed_ns / (bench_iters as u64) } else { elapsed_ns };
+        let mut report: Vec<u8> = Vec::new();
+        push_bytes(&mut report, b"markitdown_rattle bench: ");
+        push_u32(&mut report, bench_iters);
+        push_bytes(&mut report, b" conversions | ");
+        push_u64(&mut report, per / 1000);
+        push_bytes(&mut report, b".");
+        push_u32(&mut report, ((per / 100) % 10) as u32);
+        push_bytes(&mut report, b" us/conversion | out_bytes=");
+        push_u32(&mut report, if last_bytes < 4294967295 { last_bytes as u32 } else { 4294967295 });
+        push_bytes(&mut report, b" | status=");
+        push_u32(&mut report, last_status);
+        push_bytes(&mut report, b"\n");
+        let _ = us_x10;
+        let mut out = io::stdout();
+        let _ = out.write_all(report.as_slice());
+        return ExitCode::SUCCESS;
+    }
+
+    // Normal single-file conversion.
+    let (md, status) = convert_file(path.as_slice());
+    if status != STATUS_OK {
+        let mut err: Vec<u8> = Vec::new();
+        push_bytes(&mut err, b"markitdown_rattle: ");
+        push_bytes(&mut err, path.as_slice());
+        push_bytes(&mut err, b": ");
+        push_bytes(&mut err, status_reason(status).as_slice());
+        push_bytes(&mut err, b"\n");
+        let mut errw = io::stderr();
+        let _ = errw.write_all(err.as_slice());
+        return ExitCode::FAILURE;
+    }
+
+    match output_override {
+        Option::Some(ref o) => {
+            let opath = o.clone();
+            match String::from_utf8(opath) {
+                Ok(ps) => match fs::write(ps, md.as_slice()) {
+                    Ok(()) => {
+                        let mut msg: Vec<u8> = Vec::new();
+                        push_bytes(&mut msg, b"markitdown_rattle: wrote ");
+                        push_u32(&mut msg, if md.len() < 4294967295 { md.len() as u32 } else { 4294967295 });
+                        push_bytes(&mut msg, b" bytes -> ");
+                        push_bytes(&mut msg, o.as_slice());
+                        push_bytes(&mut msg, b"\n");
+                        let mut out = io::stdout();
+                        let _ = out.write_all(msg.as_slice());
+                        ExitCode::SUCCESS
+                    }
+                    Err(_) => {
+                        let mut err = io::stderr();
+                        let _ = err.write_all(b"markitdown_rattle: error writing output file\n");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(_) => {
+                    let mut err = io::stderr();
+                    let _ = err.write_all(b"markitdown_rattle: invalid utf-8 output path\n");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Option::None => {
+            let mut out = io::stdout();
+            let _ = out.write_all(md.as_slice());
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// Batch-convert every supported document in a directory (non-recursive).
+#[partial]
+#[unconfined]
+fn run_batch(dir: &[u8]) -> ExitCode {
+    match String::from_utf8(dir.to_vec()) {
+        Err(_) => {
+            let mut err = io::stderr();
+            let _ = err.write_all(b"markitdown_rattle: invalid utf-8 batch directory\n");
+            return ExitCode::FAILURE;
+        }
+        Ok(dir_str) => match fs::read_dir(dir_str) {
+            Err(_) => {
+                let mut err = io::stderr();
+                let _ = err.write_all(b"markitdown_rattle: error reading batch directory\n");
+                return ExitCode::FAILURE;
+            }
+            Ok(rd) => {
+                let mut rd = rd;
+                let mut converted: u32 = 0;
+                let mut rejected: u32 = 0;
+                let mut skipped: u32 = 0;
+                let mut report: Vec<u8> = Vec::new();
+                loop {
+                    let nxt = rd.next();
+                    match nxt {
+                        Option::None => break,
+                        Option::Some(entry_res) => match entry_res {
+                            Ok(entry) => {
+                                let is_file = match entry.file_type() {
+                                    Ok(ft) => ft.is_file(),
+                                    Err(_) => false,
+                                };
+                                if !is_file {
+                                    skipped = skipped.saturating_add(1);
+                                    continue;
+                                }
+                                let name = entry.file_name().into_vec();
+                                let kind = classify_ext(name.as_slice());
+                                if kind == KIND_OTHER {
+                                    skipped = skipped.saturating_add(1);
+                                    continue;
+                                }
+                                // Build dir/name path.
+                                let mut full: Vec<u8> = Vec::new();
+                                push_bytes(&mut full, dir);
+                                if full.len() > 0 && full[full.len() - 1] != b'/' {
+                                    full.push(b'/');
+                                }
+                                push_bytes(&mut full, name.as_slice());
+                                let file_bytes = read_path(full.as_slice());
+                                let (md, status) = convert_data(file_bytes.as_slice(), kind);
+                                emit_section_header(&mut report, name.as_slice());
+                                if status == STATUS_OK {
+                                    push_bytes(&mut report, md.as_slice());
+                                    converted = converted.saturating_add(1);
+                                } else {
+                                    push_bytes(&mut report, status_reason(status).as_slice());
+                                    push_bytes(&mut report, b"\n");
+                                    rejected = rejected.saturating_add(1);
+                                }
+                            }
+                            Err(_) => {
+                                skipped = skipped.saturating_add(1);
+                            }
+                        },
+                    }
+                }
+                push_bytes(&mut report, b"==== batch done: ");
+                push_u32(&mut report, converted);
+                push_bytes(&mut report, b" converted, ");
+                push_u32(&mut report, rejected);
+                push_bytes(&mut report, b" rejected, ");
+                push_u32(&mut report, skipped);
+                push_bytes(&mut report, b" skipped ====\n");
+                let mut out = io::stdout();
+                let _ = out.write_all(report.as_slice());
+                ExitCode::SUCCESS
+            }
+        },
+    }
+}
+
+/// Read a file given as raw path bytes; empty on error.
+#[partial]
+#[unconfined]
+fn read_path(path: &[u8]) -> Vec<u8> {
+    match String::from_utf8(path.to_vec()) {
+        Ok(ps) => match fs::read(ps) {
+            Ok(bytes) => bytes,
+            Err(_) => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    }
+}
+
+// ===== END-TO-END TESTS =====
+
+fn push_le32(out: &mut Vec<u8>, n: u32) {
+    out.push((n & 0xFF) as u8);
+    out.push(((n >> 8) & 0xFF) as u8);
+    out.push(((n >> 16) & 0xFF) as u8);
+    out.push(((n >> 24) & 0xFF) as u8);
+}
+
+/// Build a minimal single-entry stored (method 0) ZIP in memory.
+#[partial]
+#[unconfined]
+fn build_test_zip(name: &[u8], data: &[u8], declared_uncomp: u32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let crc = zip::crc32(data);
+    let dlen: u32 = if data.len() < 4294967295 { data.len() as u32 } else { 4294967295 };
+    let nlen: u32 = if name.len() < 4294967295 { name.len() as u32 } else { 4294967295 };
+    // Local file header (30 bytes + name).
+    push_bytes(&mut out, b"PK\x03\x04");
+    push_u16(&mut out, 20);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_le32(&mut out, crc);
+    push_le32(&mut out, dlen);
+    push_le32(&mut out, declared_uncomp);
+    push_u16(&mut out, nlen);
+    push_u16(&mut out, 0);
+    push_bytes(&mut out, name);
+    push_bytes(&mut out, data);
+    // Central directory header (46 bytes + name).
+    let cd_off: u32 = if out.len() < 4294967295 { out.len() as u32 } else { 4294967295 };
+    push_bytes(&mut out, b"PK\x01\x02");
+    push_u16(&mut out, 20);
+    push_u16(&mut out, 20);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_le32(&mut out, crc);
+    push_le32(&mut out, dlen);
+    push_le32(&mut out, declared_uncomp);
+    push_u16(&mut out, nlen);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_le32(&mut out, 0);
+    push_le32(&mut out, 0);
+    push_bytes(&mut out, name);
+    let cd_off_usize = if cd_off < 4294967295 { cd_off as usize } else { out.len() };
+    let cd_raw = if out.len() > cd_off_usize { out.len().saturating_sub(cd_off_usize) } else { 0usize };
+    let cd_size: u32 = if cd_raw < 4294967295 { cd_raw as u32 } else { 4294967295 };
+    // End of central directory (22 bytes).
+    push_bytes(&mut out, b"PK\x05\x06");
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 1);
+    push_u16(&mut out, 1);
+    push_le32(&mut out, cd_size);
+    push_le32(&mut out, cd_off);
+    push_u16(&mut out, 0);
+    out
+}
+
+#[partial]
+#[unconfined]
+fn push_u16(out: &mut Vec<u8>, n: u32) {
+    out.push((n & 0xFF) as u8);
+    out.push(((n >> 8) & 0xFF) as u8);
+}
+
+#[test]
+#[unconfined]
+fn test_docx_zip_roundtrip() {
+    let doc = b"<?xml version=\"1.0\"?><w:document><w:body><w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Title Here</w:t></w:r></w:p><w:p><w:r><w:t>Plain paragraph</w:t></w:r></w:p></w:body></w:document>".to_vec();
+    let zip_bytes = build_test_zip(b"word/document.xml", doc.as_slice(), doc.len() as u32);
+    let (md, status) = convert_data(zip_bytes.as_slice(), KIND_DOCX);
+    assert_eq!(status, STATUS_OK);
+    let text = String::from_utf8(md).unwrap();
+    assert!(text.contains("# Title Here"), "heading converted");
+    assert!(text.contains("Plain paragraph"), "paragraph converted");
+}
+
+#[test]
+#[unconfined]
+fn test_zip_bomb_rejected() {
+    // Declared uncompressed size 1 MB from ~200 bytes compressed: ratio > 100.
+    let payload = b"<w:document><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>".to_vec();
+    let zip_bytes = build_test_zip(b"word/document.xml", payload.as_slice(), 1_048_576);
+    let (_, status) = convert_data(zip_bytes.as_slice(), KIND_DOCX);
+    assert_eq!(status, STATUS_ZIP_BOMB);
+}
+
+#[test]
+#[unconfined]
+fn test_xxe_docx_rejected() {
+    let doc = b"<?xml version=\"1.0\"?><!DOCTYPE doc [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><w:document><w:body><w:p><w:r><w:t>&x;</w:t></w:r></w:p></w:body></w:document>".to_vec();
+    let zip_bytes = build_test_zip(b"word/document.xml", doc.as_slice(), doc.len() as u32);
+    let (_, status) = convert_data(zip_bytes.as_slice(), KIND_DOCX);
+    assert_eq!(status, STATUS_UNSAFE_XML);
+}
+
+#[test]
+#[unconfined]
+fn test_html_csv_json_pdf_dispatch() {
+    let html_in = b"<h1>Hi</h1><p>There</p><script>bad()</script>".to_vec();
+    let (md, st) = convert_data(html_in.as_slice(), KIND_HTML);
+    assert_eq!(st, STATUS_OK);
+    let text = String::from_utf8(md).unwrap();
+    assert!(text.contains("# Hi"), "html heading");
+    assert!(!text.contains("bad()"), "script stripped");
+
+    let csv_in = b"a,b\n1,2\n".to_vec();
+    let (md, st) = convert_data(csv_in.as_slice(), KIND_CSV);
+    assert_eq!(st, STATUS_OK);
+    let csv_s = String::from_utf8(md).unwrap();
+    assert!(csv_s.contains("| - |") || csv_s.contains("---"), "csv table");
+
+    let json_in = b"{\"k\": 1}".to_vec();
+    let (md, st) = convert_data(json_in.as_slice(), KIND_JSON);
+    assert_eq!(st, STATUS_OK);
+    assert!(String::from_utf8(md).unwrap().contains("**k**"), "json key");
+
+    let pdf_in = b"%PDF-1.4\n1 0 obj\n<<>>\nstream\nBT (Pdf Text) Tj ET\nendstream\n%%EOF".to_vec();
+    let (md, st) = convert_data(pdf_in.as_slice(), KIND_PDF);
+    assert_eq!(st, STATUS_OK);
+    assert!(String::from_utf8(md).unwrap().contains("Pdf Text"), "pdf text");
+
+    let other_in = b"whatever".to_vec();
+    let (_, st) = convert_data(other_in.as_slice(), KIND_OTHER);
+    assert_eq!(st, STATUS_UNSUPPORTED);
+}
+
+#[test]
+#[unconfined]
+fn test_extension_classification() {
+    assert_eq!(classify_ext(b"a/b/sample.DOCX"), KIND_DOCX);
+    assert_eq!(classify_ext(b"sheet.xlsx"), KIND_XLSX);
+    assert_eq!(classify_ext(b"deck.pptx"), KIND_PPTX);
+    assert_eq!(classify_ext(b"page.HTML"), KIND_HTML);
+    assert_eq!(classify_ext(b"page.htm"), KIND_HTML);
+    assert_eq!(classify_ext(b"rows.tsv"), KIND_TSV);
+    assert_eq!(classify_ext(b"data.json"), KIND_JSON);
+    assert_eq!(classify_ext(b"doc.pdf"), KIND_PDF);
+    assert_eq!(classify_ext(b"archive.tar"), KIND_OTHER);
+    assert_eq!(classify_ext(b"noext"), KIND_OTHER);
+    assert_eq!(classify_ext(b"dir.d"), KIND_OTHER);
+}

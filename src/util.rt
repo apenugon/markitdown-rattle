@@ -1,0 +1,535 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tiny byte-buffer, slicing, number-formatting and XML/Markdown helpers shared
+//! by every `markitdown_rattle` module. All `#[partial]`, allocation-light, and
+//! bounds-checked with explicit `if idx < buf.len()` guards so `maraca build`
+//! proves cleanly.
+
+use std::vec::Vec;
+
+/// Push one byte.
+#[partial]
+pub fn push_byte(out: &mut Vec<u8>, b: u8) {
+    out.push(b);
+}
+
+/// Push a whole byte slice.
+#[partial]
+pub fn push_bytes(out: &mut Vec<u8>, src: &[u8]) {
+    let mut i: usize = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i = i.saturating_add(1);
+    }
+}
+
+/// Push a decimal number (saturating at u32::MAX for printing).
+#[partial]
+pub fn push_u32(out: &mut Vec<u8>, mut n: u32) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut tmp: [u8; 10] = [0; 10];
+    let mut i: usize = 0;
+    while n > 0 && i < 10 {
+        tmp[i] = b'0' + (n % 10) as u8;
+        n = n / 10;
+        i = i.saturating_add(1);
+    }
+    while i > 0 {
+        i = i.saturating_sub(1);
+        if i < tmp.len() {
+            out.push(tmp[i]);
+        }
+    }
+}
+
+/// Push a decimal number from u64.
+#[partial]
+pub fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut tmp: [u8; 20] = [0; 20];
+    let mut i: usize = 0;
+    while n > 0 && i < 20 {
+        tmp[i] = b'0' + (n % 10) as u8;
+        n = n / 10;
+        i = i.saturating_add(1);
+    }
+    while i > 0 {
+        i = i.saturating_sub(1);
+        if i < tmp.len() {
+            out.push(tmp[i]);
+        }
+    }
+}
+
+/// Read a little-endian u32 from `buf` starting at `off` (0 if out of bounds).
+#[partial]
+pub fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    if off.saturating_add(4) > buf.len() {
+        return 0;
+    }
+    ((buf[off] as u32))
+        | ((buf[off.saturating_add(1)] as u32) << 8)
+        | ((buf[off.saturating_add(2)] as u32) << 16)
+        | ((buf[off.saturating_add(3)] as u32) << 24)
+}
+
+/// Read a little-endian u16 from `buf` starting at `off` (0 if out of bounds).
+#[partial]
+pub fn read_u16_le(buf: &[u8], off: usize) -> u32 {
+    if off.saturating_add(2) > buf.len() {
+        return 0;
+    }
+    ((buf[off] as u32)) | ((buf[off.saturating_add(1)] as u32) << 8)
+}
+
+/// Read a little-endian u64 from `buf` starting at `off` (0 if out of bounds).
+#[partial]
+pub fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    if off.saturating_add(8) > buf.len() {
+        return 0;
+    }
+    let mut acc: u64 = 0;
+    let mut i: usize = 8;
+    while i > 0 {
+        i = i.saturating_sub(1);
+        let idx = off.saturating_add(i);
+        if idx < buf.len() {
+            acc = (acc << 8) | (buf[idx] as u64);
+        }
+    }
+    acc
+}
+
+/// Exact byte equality.
+#[partial]
+pub fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && eq_slice(a, b)
+}
+
+#[partial]
+fn eq_slice(a: &[u8], b: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// ASCII-case-insensitive equality.
+#[partial]
+pub fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if to_lower(a[i]) != to_lower(b[i]) {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// Lowercase one ASCII byte.
+#[partial]
+pub fn to_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' {
+        b.saturating_add(32)
+    } else {
+        b
+    }
+}
+
+/// Trim ASCII whitespace from both ends; returns a subslice (no allocation).
+#[partial]
+pub fn trim_bytes(b: &[u8]) -> &[u8] {
+    let mut start: usize = 0;
+    while start < b.len() && is_space(b[start]) {
+        start = start.saturating_add(1);
+    }
+    let mut end: usize = b.len();
+    while end > start {
+        let last = if end > 0 { end.saturating_sub(1) } else { 0 };
+        if last >= b.len() {
+            break;
+        }
+        if !is_space(b[last]) {
+            break;
+        }
+        end = last;
+    }
+    let s = if start <= b.len() { start } else { b.len() };
+    let e = if end <= b.len() && end >= s { end } else { b.len() };
+    b.split_at(s).1.split_at(e - s).0
+}
+
+#[partial]
+pub fn is_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' || b == 11 || b == 12
+}
+
+/// Safe subslice: empty slice when start/end are out of range or inverted.
+#[partial]
+pub fn slice_safe(b: &[u8], start: usize, end: usize) -> &[u8] {
+    if start >= b.len() {
+        return b.split_at(b.len()).1;
+    }
+    let e = if end > b.len() || end <= start { b.len() } else { end };
+    b.split_at(start).1.split_at(e - start).0
+}
+
+/// Safe subslice from `start` to end of `b`.
+#[partial]
+pub fn slice_from(b: &[u8], start: usize) -> &[u8] {
+    let s = if start <= b.len() { start } else { b.len() };
+    b.split_at(s).1
+}
+
+/// Clone a byte slice into a fresh Vec.
+#[partial]
+pub fn clone_bytes(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, s);
+    out
+}
+
+/// Check if `s` starts with `prefix` (case-sensitive).
+#[partial]
+pub fn starts_with(s: &[u8], prefix: &[u8]) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len() {
+        if s[i] != prefix[i] {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// Check if `s` starts with `prefix` (case-insensitive).
+#[partial]
+pub fn starts_with_ci(s: &[u8], prefix: &[u8]) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len() {
+        if to_lower(s[i]) != to_lower(prefix[i]) {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// Find the first occurrence of `needle` in `hay`; returns index or usize::MAX.
+#[partial]
+pub fn find_subslice(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.len() == 0 {
+        return 0;
+    }
+    if hay.len() < needle.len() {
+        return usize_max();
+    }
+    let mut i: usize = 0;
+    while i.saturating_add(needle.len()) <= hay.len() {
+        let mut j: usize = 0;
+        let mut match_ok = true;
+        while j < needle.len() {
+            if hay[i.saturating_add(j)] != needle[j] {
+                match_ok = false;
+                break;
+            }
+            j = j.saturating_add(1);
+        }
+        if match_ok {
+            return i;
+        }
+        i = i.saturating_add(1);
+    }
+    usize_max()
+}
+
+/// Find the first occurrence of byte `target` in `hay`; returns index or usize::MAX.
+#[partial]
+pub fn find_byte(hay: &[u8], target: u8) -> usize {
+    let mut i: usize = 0;
+    while i < hay.len() {
+        if hay[i] == target {
+            return i;
+        }
+        i = i.saturating_add(1);
+    }
+    usize_max()
+}
+
+/// Find the LAST occurrence of byte `target` in `hay` (search backwards);
+/// returns index or usize::MAX. Used to locate the ZIP EOCD record.
+#[partial]
+pub fn find_byte_rindex(hay: &[u8], target: u8) -> usize {
+    if hay.len() == 0 {
+        return usize_max();
+    }
+    let mut i: usize = hay.len().saturating_sub(1);
+    loop {
+        if i >= hay.len() {
+            break;
+        }
+        if hay[i] == target {
+            return i;
+        }
+        if i == 0 {
+            break;
+        }
+        i = i - 1;
+    }
+    usize_max()
+}
+
+/// usize::MAX as a literal (Rattle has no std::usize::MAX const in scope).
+#[partial]
+pub fn usize_max() -> usize {
+    18446744073709551615
+}
+
+/// Parse an ASCII decimal number, stopping at the first non-digit.
+#[partial]
+pub fn parse_u32_prefix(b: &[u8]) -> u32 {
+    let mut acc: u32 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c >= b'0' && c <= b'9' {
+            acc = acc.saturating_mul(10).saturating_add((c - b'0') as u32);
+        } else {
+            break;
+        }
+        i = i.saturating_add(1);
+    }
+    acc
+}
+
+/// Decode an XML/HTML character entity reference at the start of `s` (after the
+/// leading `&`). Handles `&amp; &lt; &gt; &quot; &apos;` and numeric `&#NN;` /
+/// `&#xHH;`. Returns (decoded_bytes, bytes_consumed_including_semicolon).
+/// If `s` does not start with a recognized entity, returns (empty, 0).
+#[partial]
+pub fn decode_entity(s: &[u8]) -> (Vec<u8>, usize) {
+    if s.len() < 2 {
+        return (Vec::new(), 0);
+    }
+    if s.len() == 0 || s[0] != b'&' {
+        return (Vec::new(), 0);
+    }
+    // Named entities.
+    if starts_with(s, b"&amp;") {
+        return (b"&".to_vec(), 5);
+    }
+    if starts_with(s, b"&lt;") {
+        return (b"<".to_vec(), 4);
+    }
+    if starts_with(s, b"&gt;") {
+        return (b">".to_vec(), 4);
+    }
+    if starts_with(s, b"&quot;") {
+        return (b"\"".to_vec(), 6);
+    }
+    if starts_with(s, b"&apos;") {
+        return (b"'".to_vec(), 6);
+    }
+    if starts_with(s, b"&nbsp;") {
+        return (b" ".to_vec(), 6);
+    }
+    // Numeric character reference.
+    let semi = find_byte(s, b';');
+    if semi == usize_max() || semi < 3 || s.len() < 3 {
+        return (Vec::new(), 0);
+    }
+    let mut i: usize = 2;
+    let mut is_hex = false;
+    if semi >= 4 && s.len() > 2 && (s[2] == b'x' || s[2] == b'X') {
+        is_hex = true;
+        i = 3;
+    }
+    let mut code: u32 = 0;
+    let mut valid = i < semi && i < s.len();
+    while valid && i < semi && i < s.len() {
+        if i >= s.len() {
+            break;
+        }
+        let c = s[i];
+        let digit = if c >= b'0' && c <= b'9' {
+            (c - b'0') as u32
+        } else if is_hex && c >= b'a' && c <= b'f' {
+            (c - b'a' as u8 + 10) as u32
+        } else if is_hex && c >= b'A' && c <= b'F' {
+            (c - b'A' as u8 + 10) as u32
+        } else {
+            valid = false;
+            0
+        };
+        if valid {
+            code = code.saturating_mul(if is_hex { 16 } else { 10 }).saturating_add(digit);
+        }
+        i = i.saturating_add(1);
+    }
+    if !valid || code == 0 || code > 0x10FFFF {
+        return (Vec::new(), 0);
+    }
+    // Encode the code point as UTF-8.
+    let mut out: Vec<u8> = Vec::new();
+    push_codepoint_utf8(&mut out, code);
+    (out, semi.saturating_add(1))
+}
+
+/// Encode a Unicode code point as UTF-8 bytes.
+#[partial]
+pub fn push_codepoint_utf8(out: &mut Vec<u8>, cp: u32) {
+    let low: u8 = if cp < 256 { cp as u8 } else { 255 };
+    if cp < 0x80 {
+        out.push(low);
+    } else if cp < 0x800 {
+        let b1 = cp / 64;
+        let b1c: u8 = if b1 < 256 { b1 as u8 } else { 255 };
+        out.push(0xC0u8 | (b1c & 0x1F));
+        out.push(0x80u8 | (low & 0x3F));
+    } else if cp < 0x10000 {
+        let b1 = cp / 4096;
+        let b1c: u8 = if b1 < 256 { b1 as u8 } else { 255 };
+        let b2 = cp / 64;
+        let b2c: u8 = if b2 < 256 { b2 as u8 } else { 255 };
+        out.push(0xE0u8 | (b1c & 0x0F));
+        out.push(0x80u8 | (b2c & 0x3F));
+        out.push(0x80u8 | (low & 0x3F));
+    } else {
+        let b1 = cp / 262144;
+        let b1c: u8 = if b1 < 256 { b1 as u8 } else { 255 };
+        let b2 = cp / 4096;
+        let b2c: u8 = if b2 < 256 { b2 as u8 } else { 255 };
+        let b3 = cp / 64;
+        let b3c: u8 = if b3 < 256 { b3 as u8 } else { 255 };
+        out.push(0xF0u8 | (b1c & 0x07));
+        out.push(0x80u8 | (b2c & 0x3F));
+        out.push(0x80u8 | (b3c & 0x3F));
+        out.push(0x80u8 | (low & 0x3F));
+    }
+}
+
+/// Decode XML text entities in `src` into `out`, respecting the entity-expansion
+/// byte budget (billion-laughs immunity). `max_expanded` bounds total output.
+#[partial]
+pub fn decode_xml_text(src: &[u8], out: &mut Vec<u8>, max_expanded: usize) {
+    let mut i: usize = 0;
+    while i < src.len() && out.len() < max_expanded {
+        if src[i] == b'&' {
+            let (decoded, consumed) = decode_entity(slice_from(src, i));
+            if consumed > 0 {
+                let mut j: usize = 0;
+                while j < decoded.len() && out.len() < max_expanded {
+                    out.push(decoded[j]);
+                    j = j.saturating_add(1);
+                }
+                i = i.saturating_add(consumed);
+                continue;
+            }
+        }
+        out.push(src[i]);
+        i = i.saturating_add(1);
+    }
+}
+
+/// Escape a byte slice for safe GFM Markdown table-cell / inline-text output:
+/// escapes `|` (table column separator) and newlines (cell breaks).
+#[partial]
+pub fn escape_md_cell(src: &[u8], out: &mut Vec<u8>) {
+    let mut i: usize = 0;
+    while i < src.len() {
+        let b = src[i];
+        if b == b'|' {
+            out.push(b'\\');
+            out.push(b'|');
+        } else if b == b'\n' || b == b'\r' {
+            out.push(b' ');
+        } else {
+            out.push(b);
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+/// Extract the text content of an XML element starting at `<tag ...>` and ending
+/// at `</tag>`, decoding character entities. `tag` is the element name (no `<`).
+/// Returns the decoded text bytes. Bounded by `max_text`.
+#[partial]
+pub fn extract_element_text(xml: &[u8], tag: &[u8], max_text: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    // Find "<tag" followed by space, '>', or '/'.
+    let open_needle_len = tag.len().saturating_add(1);
+    let mut open_tag: [u8; 64] = [0; 64];
+    open_tag[0] = b'<';
+    let mut k: usize = 0;
+    while k < tag.len() && k < 62 {
+        let slot = saturating_add_one(k);
+        if slot < 63 {
+            open_tag[slot] = tag[k];
+        }
+        k = k.saturating_add(1);
+    }
+    let _ = open_needle_len;
+    let onlen = if tag.len().saturating_add(1) < 64 { tag.len().saturating_add(1) } else { 63 };
+    let open_start = find_subslice(xml, &open_tag[..onlen]);
+    if open_start == usize_max() {
+        return out;
+    }
+    // Skip past the '>' that ends the open tag.
+    let after_open = slice_from(xml, open_start);
+    let gt = find_byte(after_open, b'>');
+    if gt == usize_max() {
+        return out;
+    }
+    let text_start = open_start.saturating_add(gt).saturating_add(1);
+    // Find "</tag>".
+    let mut close_tag: [u8; 64] = [0; 64];
+    close_tag[0] = b'<';
+    close_tag[1] = b'/';
+    let mut m: usize = 0;
+    while m < tag.len() && m < 61 {
+        let slot = saturating_add_two(m);
+        if slot < 64 {
+            close_tag[slot] = tag[m];
+        }
+        m = m.saturating_add(1);
+    }
+    let clens = if tag.len().saturating_add(2) < 64 { tag.len().saturating_add(2) } else { 63 };
+    let close_start = find_subslice(slice_from(xml, text_start), &close_tag[..clens]);
+    if close_start == usize_max() {
+        return out;
+    }
+    let raw_text = slice_safe(xml, text_start, text_start.saturating_add(close_start));
+    decode_xml_text(raw_text, &mut out, max_text);
+    out
+}
+
+#[partial]
+fn saturating_add_one(k: usize) -> usize {
+    k.saturating_add(1)
+}
+
+#[partial]
+fn saturating_add_two(k: usize) -> usize {
+    k.saturating_add(2)
+}

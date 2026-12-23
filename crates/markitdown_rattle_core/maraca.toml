@@ -1,0 +1,10 @@
+[seed]
+name = "markitdown_rattle_core"
+version = "0.1.0"
+edition = "2026"
+description = "Formally verified core for markitdown-rattle (zero-Python Microsoft markitdown replacement): zip-bomb ratio & EOCD/local-header bounds, XXE/DOCTYPE/billion-laughs XML rejection, RFC 1951 LZ77 window safety, CSV cell bounds, PDF xref object bounds, UTF-8 lead-byte length, and Markdown escape classification."
+license = "Apache-2.0"
+repository = "https://github.com/apenugon/markitdown-rattle"
+keywords = ["markitdown", "zip", "deflate", "xml", "pdf", "verified"]
+
+[dependencies]

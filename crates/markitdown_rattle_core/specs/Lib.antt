@@ -1,0 +1,104 @@
+-- Copyright 2026 apenugon / maraca contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Value-level AnTT specifications for markitdown_rattle_core v0.1.0
+-- (zip-bomb ratio & EOCD/local-header bounds, XXE/DOCTYPE/billion-laughs
+-- XML rejection, RFC 1951 LZ77 back-reference distance safety, CSV cell
+-- bounds, PDF cross-reference object bounds, UTF-8 lead-byte sequence
+-- length, and Markdown control-character classification).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, eqb, false, ltb, true, ◌&&◌, ◌≡◌
+from native.Bool use leb
+from std.Bool use ◌||◌, not
+
+-- 1. Zip-bomb expansion ratio guard: uncompressed bytes <= compressed * max_ratio
+--    AND a hard 64,000,000-byte absolute cap (zip-bomb immunity proof).
+--    The multiplication must not overflow u64.
+abbrev pub zip_bomb_ratio_guard_spec : ℕ → ℕ → ℕ → Bool
+zip_bomb_ratio_guard_spec compressed uncompressed max_ratio =
+  leb uncompressed (compressed * max_ratio) && leb uncompressed 64000000 &&
+  leb (compressed * max_ratio) 18446744073709551615
+
+-- 2. EOCD + central directory containment guard: EOCD record (22 bytes) and
+--    the central directory region [cd_off .. cd_off+cd_size] fit inside the
+--    archive of file_len bytes.
+abbrev pub zip_eocd_bounds_guard_spec : ℕ → ℕ → ℕ → ℕ → Bool
+zip_eocd_bounds_guard_spec file_len eocd_off cd_size cd_off =
+  leb 22 eocd_off && ltb eocd_off file_len &&
+  leb cd_size (file_len - cd_off) && ltb cd_off file_len
+
+-- 3. Local file header bounds guard: 30-byte fixed header + name_len + extra_len
+--    + comp_size starting at `off` all fit inside the archive, with the 4-byte
+--    signature at `off`.  Each addition must not overflow u64.
+abbrev pub zip_local_hdr_bounds_guard_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+zip_local_hdr_bounds_guard_spec file_len off name_len extra_len comp_size =
+  leb 34 off && ltb off file_len &&
+  leb (30 + name_len) 18446744073709551615 &&
+  leb ((30 + name_len) + extra_len) 18446744073709551615 &&
+  leb (((30 + name_len) + extra_len) + comp_size) (file_len - off)
+
+-- 4. Zip entry count guard: entry count fits a u32 budget and stays within a
+--    caller-supplied maximum (bounds central-directory scan work).
+abbrev pub zip_entry_count_guard_spec : ℕ → ℕ → Bool
+zip_entry_count_guard_spec entries max_entries =
+  leb entries 4294967295 && leb entries max_entries
+
+-- 5. XML DOCTYPE / entity / XXE rejection guard: reject when a DOCTYPE is
+--    present AND an entity is declared AND it carries an external SYSTEM/PUBLIC
+--    id — but ALWAYS reject a DOCTYPE with internal entity expansion
+--    (billion-laughs) and ANY external entity id.
+abbrev pub xml_doctype_xxe_reject_guard_spec : Bool → Bool → Bool → Bool
+xml_doctype_xxe_reject_guard_spec is_doctype is_entity has_external_id =
+  not (is_doctype && (is_entity || has_external_id))
+
+-- 6. XML nesting depth guard: element nesting depth stays within a bounded
+--    budget (prevents stack-overflow from pathological nesting).
+abbrev pub xml_nesting_depth_guard_spec : ℕ → ℕ → Bool
+xml_nesting_depth_guard_spec depth max_depth =
+  leb depth max_depth && leb max_depth 512
+
+-- 7. XML entity expansion byte guard: total expanded bytes stay within a
+--    hard ceiling (billion-laughs / entity-explosion immunity).
+abbrev pub xml_entity_expansion_guard_spec : ℕ → ℕ → Bool
+xml_entity_expansion_guard_spec expanded_bytes max_bytes =
+  leb expanded_bytes max_bytes && leb max_bytes 64000000
+
+-- 8. RFC 1951 LZ77 back-reference distance guard: a match of `dist` bytes back
+--    from output position `out_len` is in-bounds when dist <= out_len and
+--    dist stays within the 32 KiB window, with copy length 3..=258.
+abbrev pub deflate_window_dist_guard_spec : ℕ → ℕ → ℕ → Bool
+deflate_window_dist_guard_spec dist out_len max_win =
+  leb 1 dist && leb dist out_len && leb dist max_win && leb max_win 32768
+
+-- 9. CSV cell bounds guard: row/column counts stay within u32 and within a
+--    caller-supplied budget (bounds CSV/TSV table allocation).
+abbrev pub csv_cell_bounds_guard_spec : ℕ → ℕ → ℕ → ℕ → Bool
+csv_cell_bounds_guard_spec row_count col_count max_rows max_cols =
+  leb row_count 4294967295 && leb col_count 4294967295 &&
+  leb row_count max_rows && leb col_count max_cols
+
+-- 10. PDF cross-reference object bounds guard: an object stream of stream_len
+--     bytes starting at obj_off fits inside a file of file_len bytes, with the
+--     4-byte "obj" keyword slot and a hard stream ceiling.
+abbrev pub pdf_xref_obj_bounds_guard_spec : ℕ → ℕ → ℕ → Bool
+pdf_xref_obj_bounds_guard_spec file_len obj_off stream_len =
+  leb 3 obj_off && ltb obj_off file_len &&
+  leb stream_len (file_len - obj_off) && leb stream_len 64000000
+
+-- 11. Exact UTF-8 sequence length for a lead byte b:
+--     0xxxxxxx -> 1, 110xxxxx -> 2, 1110xxxx -> 3, 11110xxx -> 4,
+--     invalid lead (10xxxxxx continuation or 11111xxx overlong) -> 0.
+abbrev pub utf8_lead_byte_len_spec : ℕ → ℕ
+utf8_lead_byte_len_spec b =
+  cond (leb b 127) 1
+    (cond (leb 192 b && leb b 223) 2
+      (cond (leb 224 b && leb b 239) 3
+        (cond (leb 240 b && leb b 247) 4 0)))
+
+-- 12. Exact Markdown control-character classification: escape needed iff byte
+--     is one of '*', '_', '[', ']', '`', '\', '|', '<', '>'.
+abbrev pub md_escape_needed_spec : ℕ → Bool
+md_escape_needed_spec b =
+  eqb b 42 || eqb b 95 || eqb b 91 || eqb b 93 || eqb b 96 ||
+  eqb b 92 || eqb b 124 || eqb b 60 || eqb b 62

@@ -1,0 +1,312 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! XLSX → GFM Markdown converter. Reads `xl/sharedStrings.xml` (the string
+//! table) and `xl/worksheets/sheet1.xml` (the first worksheet), maps cells to a
+//! clean GFM Markdown table. Handles inline strings (`<is><t>`) and shared-string
+//! references (`<v>` index into sharedStrings). All arithmetic in `usize` with
+//! explicit bounds guards.
+
+use std::vec::Vec;
+
+use crate::util::{
+    clone_bytes, find_subslice, push_bytes, push_u32, slice_from, slice_safe, trim_bytes, usize_max,
+};
+use crate::xml::{xml_extract_all_text, xml_is_safe, xml_extract_text};
+
+/// Convert an XLSX worksheet to GFM Markdown. `shared_strings` is the raw bytes
+/// of `xl/sharedStrings.xml` (may be empty), `sheet` is the raw bytes of
+/// `xl/worksheets/sheet1.xml`. Returns Markdown bytes.
+#[partial]
+pub fn xlsx_to_markdown(shared_strings: &[u8], sheet: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if !xml_is_safe(sheet) {
+        push_bytes(&mut out, b"*[rejected: unsafe XML]*\n");
+        return out;
+    }
+
+    // Parse shared strings into a list.
+    let mut strings: Vec<Vec<u8>> = Vec::new();
+    if shared_strings.len() > 0 {
+        parse_shared_strings(shared_strings, &mut strings, 65536);
+    }
+
+    // Parse rows: <row ...>...</row>, cells: <c ...>...</c>.
+    let mut rows: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut search_from: usize = 0;
+    while search_from < sheet.len() && rows.len() < 4096 {
+        let rest = slice_from(sheet, search_from);
+        // Find next <row.
+        let row_start = find_subslice(rest, b"<row");
+        if row_start == usize_max() {
+            break;
+        }
+        let abs_row = search_from.saturating_add(row_start);
+        // Verify word boundary.
+        let after = abs_row.saturating_add(4);
+        if after < sheet.len() {
+            let c = sheet[after];
+            if c != b' ' && c != b'>' && c != b'/' && c != b'\t' && c != b'\r' && c != b'\n' {
+                search_from = abs_row.saturating_add(1);
+                continue;
+            }
+        }
+        // Find </row>.
+        let row_close = find_subslice(slice_from(sheet, abs_row), b"</row>");
+        if row_close == usize_max() {
+            break;
+        }
+        let row_end = abs_row.saturating_add(row_close).saturating_add(6);
+        let row_bytes = slice_safe(sheet, abs_row, row_end);
+
+        // Parse cells within the row.
+        let mut cells: Vec<Vec<u8>> = Vec::new();
+        let mut cell_from: usize = 0;
+        while cell_from < row_bytes.len() && cells.len() < 256 {
+            let crest = slice_from(row_bytes, cell_from);
+            let cstart = find_subslice(crest, b"<c");
+            if cstart == usize_max() {
+                break;
+            }
+            let abs_c = cell_from.saturating_add(cstart);
+            let cafter = abs_c.saturating_add(2);
+            if cafter < row_bytes.len() {
+                let cc = row_bytes[cafter];
+                if cc != b' ' && cc != b'>' && cc != b'/' && cc != b'\t' && cc != b'\r' && cc != b'\n' {
+                    cell_from = abs_c.saturating_add(1);
+                    continue;
+                }
+            }
+            // Find the end of this <c> element (self-closing or </c>).
+            let cgt = find_byte_local(slice_from(row_bytes, cafter), b'>');
+            if cgt == usize_max() {
+                break;
+            }
+            let ctag_end = cafter.saturating_add(cgt).saturating_add(1);
+            let ctag_body = slice_safe(row_bytes, cafter, ctag_end);
+            // Self-closing? <c ... />
+            let self_closing = ctag_body.len() >= 2 && ctag_body[ctag_body.len().saturating_sub(2)] == b'/';
+            // Check cell type attribute t="s" (shared string) or t="inlineStr".
+            let cell_type = extract_attr_local(ctag_body, b"t");
+            let mut cell_text: Vec<u8> = Vec::new();
+            if !self_closing {
+                // Find </c>.
+                let cclose = find_subslice(slice_from(row_bytes, ctag_end), b"</c>");
+                if cclose == usize_max() {
+                    break;
+                }
+                let cell_content_end = ctag_end.saturating_add(cclose);
+                let cell_content = slice_safe(row_bytes, ctag_end, cell_content_end);
+                if eq_bytes_local(cell_type.as_slice(), b"s") {
+                    // Shared string reference: <v>index</v>.
+                    let idx_text = xml_extract_text(cell_content, b"v", 32);
+                    let idx = parse_usize_local(trim_bytes(idx_text.as_slice()));
+                    if idx < strings.len() {
+                        push_bytes(&mut cell_text, strings[idx].as_slice());
+                    }
+                } else if eq_bytes_local(cell_type.as_slice(), b"inlineStr") {
+                    // Inline string: <is><t>text</t></is>.
+                    xml_extract_all_text(cell_content, b"t", &mut cell_text, 4096);
+                } else {
+                    // Numeric or other: <v>value</v>.
+                    let v_text = xml_extract_text(cell_content, b"v", 256);
+                    push_bytes(&mut cell_text, trim_bytes(v_text.as_slice()));
+                }
+                cell_from = cell_content_end.saturating_add(4);
+            } else {
+                cell_from = ctag_end;
+            }
+            cells.push(cell_text);
+        }
+        if cells.len() > 0 {
+            rows.push(cells);
+        }
+        search_from = row_end;
+    }
+
+    if rows.len() == 0 {
+        push_bytes(&mut out, b"*(empty worksheet)*\n");
+        return out;
+    }
+
+    // Compute column count.
+    let mut max_cols: usize = 0;
+    let mut ri: usize = 0;
+    while ri < rows.len() {
+        if rows[ri].len() > max_cols {
+            max_cols = rows[ri].len();
+        }
+        ri = ri.saturating_add(1);
+    }
+
+    // Emit header + separator + data rows.
+    let mut ci: usize = 0;
+    while ci < max_cols {
+        out.push(b'|');
+        out.push(b' ');
+        if ci < rows[0].len() {
+            push_bytes(&mut out, rows[0][ci].as_slice());
+        }
+        out.push(b' ');
+        ci = ci.saturating_add(1);
+    }
+    out.push(b'|');
+    out.push(b'\n');
+    ci = 0;
+    while ci < max_cols {
+        out.push(b'|');
+        out.push(b' ');
+        out.push(b'-');
+        out.push(b' ');
+        ci = ci.saturating_add(1);
+    }
+    out.push(b'|');
+    out.push(b'\n');
+    let mut di: usize = 1;
+    while di < rows.len() {
+        ci = 0;
+        while ci < max_cols {
+            out.push(b'|');
+            out.push(b' ');
+            if ci < rows[di].len() {
+                push_bytes(&mut out, rows[di][ci].as_slice());
+            }
+            out.push(b' ');
+            ci = ci.saturating_add(1);
+        }
+        out.push(b'|');
+        out.push(b'\n');
+        di = di.saturating_add(1);
+    }
+    out
+}
+
+/// Parse `xl/sharedStrings.xml` into a list of string values. Each `<si>` element
+/// contributes one string (concatenating all `<t>` runs within it).
+#[partial]
+fn parse_shared_strings(xml: &[u8], out: &mut Vec<Vec<u8>>, max_strings: usize) {
+    let mut search_from: usize = 0;
+    while search_from < xml.len() && out.len() < max_strings {
+        let rest = slice_from(xml, search_from);
+        let si_start = find_subslice(rest, b"<si");
+        if si_start == usize_max() {
+            break;
+        }
+        let abs = search_from.saturating_add(si_start);
+        let after = abs.saturating_add(3);
+        if after < xml.len() {
+            let c = xml[after];
+            if c != b' ' && c != b'>' && c != b'/' && c != b'\t' && c != b'\r' && c != b'\n' {
+                search_from = abs.saturating_add(1);
+                continue;
+            }
+        }
+        let si_close = find_subslice(slice_from(xml, abs), b"</si>");
+        if si_close == usize_max() {
+            break;
+        }
+        let si_end = abs.saturating_add(si_close).saturating_add(5);
+        let si_bytes = slice_safe(xml, abs, si_end);
+        let mut text: Vec<u8> = Vec::new();
+        xml_extract_all_text(si_bytes, b"t", &mut text, 65536);
+        out.push(text);
+        search_from = si_end;
+    }
+}
+
+#[partial]
+fn find_byte_local(hay: &[u8], target: u8) -> usize {
+    let mut i: usize = 0;
+    while i < hay.len() {
+        if hay[i] == target {
+            return i;
+        }
+        i = i.saturating_add(1);
+    }
+    usize_max()
+}
+
+#[partial]
+fn extract_attr_local(tag: &[u8], attr: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < tag.len() {
+        if i.saturating_add(attr.len()) <= tag.len() {
+            let mut ok = true;
+            let mut k: usize = 0;
+            while k < attr.len() {
+                let a = tag[i.saturating_add(k)];
+                let al = if a >= b'A' && a <= b'Z' { a.saturating_add(32) } else { a };
+                if al != attr[k] {
+                    ok = false;
+                    break;
+                }
+                k = k.saturating_add(1);
+            }
+            let before_ok = i == 0 || tag[i.saturating_sub(1)] == b' ' || tag[i.saturating_sub(1)] == b'\t';
+            if ok && before_ok {
+                let j0 = i.saturating_add(attr.len());
+                let mut j = j0;
+                while j < tag.len() && (tag[j] == b' ' || tag[j] == b'\t') {
+                    j = j.saturating_add(1);
+                }
+                if j < tag.len() && tag[j] == b'=' {
+                    j = j.saturating_add(1);
+                    while j < tag.len() && (tag[j] == b' ' || tag[j] == b'\t') {
+                        j = j.saturating_add(1);
+                    }
+                    if j < tag.len() && (tag[j] == b'"' || tag[j] == b'\'') {
+                        let q = tag[j];
+                        j = j.saturating_add(1);
+                        let vs = j;
+                        while j < tag.len() && tag[j] != q {
+                            j = j.saturating_add(1);
+                        }
+                        let mut k2 = vs;
+                        while k2 < j {
+                            if k2 < tag.len() {
+                                out.push(tag[k2]);
+                            }
+                            k2 = k2.saturating_add(1);
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+#[partial]
+fn eq_bytes_local(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && {
+        let mut i: usize = 0;
+        let mut ok = true;
+        while i < a.len() {
+            if a[i] != b[i] {
+                ok = false;
+                break;
+            }
+            i = i.saturating_add(1);
+        }
+        ok
+    }
+}
+
+#[partial]
+fn parse_usize_local(b: &[u8]) -> usize {
+    let mut acc: usize = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c >= b'0' && c <= b'9' {
+            acc = acc.saturating_mul(10).saturating_add((c - b'0') as usize);
+        } else {
+            break;
+        }
+        i = i.saturating_add(1);
+    }
+    acc
+}

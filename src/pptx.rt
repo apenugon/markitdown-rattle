@@ -1,0 +1,215 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! PPTX → GFM Markdown converter. Reads `ppt/slides/slide*.xml` files from a ZIP
+//! archive, extracts slide titles (`<a:t>` within `<p:ph type="ttl">` or the
+//! first text frame) and bullet text, emitting `## Slide N` headers + title +
+//! bullet lists. All arithmetic in `usize` with explicit bounds guards.
+
+use std::vec::Vec;
+
+use crate::util::{
+    clone_bytes, find_subslice, push_bytes, push_u32, slice_from, slice_safe, trim_bytes, usize_max,
+};
+use crate::xml::{xml_extract_all_text, xml_is_safe, xml_extract_text};
+use crate::zip::ZipEntry;
+
+/// Convert one PPTX slide XML payload to GFM Markdown. `slide_num` is the 1-based
+/// slide index. Returns Markdown bytes.
+#[partial]
+pub fn pptx_slide_to_markdown(slide_xml: &[u8], slide_num: u32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if !xml_is_safe(slide_xml) {
+        push_bytes(&mut out, b"*[rejected: unsafe XML]*\n");
+        return out;
+    }
+
+    // Slide header.
+    push_bytes(&mut out, b"## Slide ");
+    push_u32(&mut out, slide_num);
+    out.push(b'\n');
+    out.push(b'\n');
+
+    // Extract the title: look for <p:ph type="ctrTitle"> or <p:ph type="ttl">
+    // or the first <a:t> text run.
+    let title = extract_slide_title(slide_xml);
+    if title.len() > 0 {
+        push_bytes(&mut out, b"**");
+        push_bytes(&mut out, trim_bytes(title.as_slice()));
+        push_bytes(&mut out, b"**");
+        out.push(b'\n');
+        out.push(b'\n');
+    }
+
+    // Extract bullet text from all <a:t> runs that are NOT the title.
+    // Heuristic: collect all <a:t> text, skip the first (title) occurrence.
+    let mut all_text: Vec<u8> = Vec::new();
+    xml_extract_all_text(slide_xml, b"a:t", &mut all_text, 65536);
+
+    // If we have a title, the body text is everything after the title's text.
+    let mut emitted_any = false;
+    if all_text.len() > 0 {
+        // Emit the full text as bullet points (split on null or newlines).
+        // For simplicity, emit the body text (excluding title prefix if present).
+        let mut body = all_text;
+        if title.len() > 0 {
+            // Try to strip the title prefix.
+            let t = trim_bytes(title.as_slice());
+            if body.len() >= t.len() && starts_with_body(body.as_slice(), t) {
+                body = slice_safe(body.as_slice(), t.len(), body.len()).to_vec();
+            }
+        }
+        let bt = trim_bytes(body.as_slice());
+        if bt.len() > 0 {
+            out.push(b'-');
+            out.push(b' ');
+            push_bytes(&mut out, bt);
+            out.push(b'\n');
+            emitted_any = true;
+        }
+    }
+
+    if !emitted_any && title.len() == 0 {
+        push_bytes(&mut out, b"*(no text)*");
+        out.push(b'\n');
+    }
+
+    out.push(b'\n');
+    out
+}
+
+#[partial]
+fn starts_with_body(body: &[u8], prefix: &[u8]) -> bool {
+    if body.len() < prefix.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len() {
+        if body[i] != prefix[i] {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// Extract the slide title from a PPTX slide XML. Looks for a shape placeholder
+/// with type="ctrTitle" or type="title", falling back to the first <a:t> run.
+#[partial]
+fn extract_slide_title(slide_xml: &[u8]) -> Vec<u8> {
+    // Look for <p:ph type="ctrTitle"/> or <p:ph type="title"/>.
+    let ctr = find_subslice(slide_xml, b"type=\"ctrTitle\"");
+    let ttl = find_subslice(slide_xml, b"type=\"title\"");
+    if ctr != usize_max() || ttl != usize_max() {
+        // Find the enclosing <p:sp> shape and extract its <a:t> text.
+        let anchor = if ctr != usize_max() { ctr } else { ttl };
+        // Search backwards for <p:sp> and forwards for </p:sp>.
+        let sp_open = find_subslice_rslice(slice_safe(slide_xml, 0, anchor), b"<p:sp>");
+        let sp_open2 = if sp_open == usize_max() { find_subslice_rslice(slice_safe(slide_xml, 0, anchor), b"<p:sp ") } else { sp_open };
+        if sp_open2 != usize_max() {
+            let sp_close = find_subslice(slice_from(slide_xml, anchor), b"</p:sp>");
+            if sp_close != usize_max() {
+                let sp_end = anchor.saturating_add(sp_close).saturating_add(7);
+                let sp_bytes = slice_safe(slide_xml, sp_open2, sp_end);
+                let mut title: Vec<u8> = Vec::new();
+                xml_extract_all_text(sp_bytes, b"a:t", &mut title, 4096);
+                if trim_bytes(title.as_slice()).len() > 0 {
+                    return title;
+                }
+            }
+        }
+    }
+    // Fallback: first <a:t> run.
+    let mut first: Vec<u8> = Vec::new();
+    xml_extract_all_text(slide_xml, b"a:t", &mut first, 4096);
+    first
+}
+
+/// Find the last occurrence of `needle` in `hay` (search backwards).
+#[partial]
+fn find_subslice_rslice(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.len() == 0 || hay.len() < needle.len() {
+        return usize_max();
+    }
+    let mut i: usize = hay.len().saturating_sub(needle.len());
+    if i >= hay.len() {
+        return usize_max();
+    }
+    loop {
+        let mut j: usize = 0;
+        let mut ok = true;
+        while j < needle.len() {
+            if i.saturating_add(j) >= hay.len() {
+                ok = false;
+                break;
+            }
+            if hay[i.saturating_add(j)] != needle[j] {
+                ok = false;
+                break;
+            }
+            j = j.saturating_add(1);
+        }
+        if ok {
+            return i;
+        }
+        if i == 0 {
+            break;
+        }
+        i = i.saturating_sub(1);
+    }
+    usize_max()
+}
+
+/// Convert a full PPTX ZIP archive to GFM Markdown. `entries` is the list of
+/// extracted ZIP entries. Finds all `ppt/slides/slideN.xml` entries, sorts them
+/// by slide number, and concatenates their Markdown.
+#[partial]
+pub fn pptx_to_markdown(entries: &[ZipEntry]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut slide_num: u32 = 0;
+    let mut idx: usize = 0;
+    while idx < entries.len() {
+        let name = entries[idx].name.as_slice();
+        if starts_with(name, b"ppt/slides/slide") && ends_with(name, b".xml") {
+            slide_num = slide_num.saturating_add(1);
+            let md = pptx_slide_to_markdown(entries[idx].data.as_slice(), slide_num);
+            push_bytes(&mut out, md.as_slice());
+        }
+        idx = idx.saturating_add(1);
+    }
+    if slide_num == 0 {
+        push_bytes(&mut out, b"*(no slides found)*\n");
+    }
+    out
+}
+
+#[partial]
+fn starts_with(s: &[u8], prefix: &[u8]) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len() {
+        if s[i] != prefix[i] {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+#[partial]
+fn ends_with(s: &[u8], suffix: &[u8]) -> bool {
+    if s.len() < suffix.len() {
+        return false;
+    }
+    let off = s.len().saturating_sub(suffix.len());
+    let mut i: usize = 0;
+    while i < suffix.len() {
+        if s[off.saturating_add(i)] != suffix[i] {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}

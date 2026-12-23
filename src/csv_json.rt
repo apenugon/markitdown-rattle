@@ -1,0 +1,452 @@
+// CSV / TSV -> aligned GFM Markdown tables (RFC 4180 quoting), and a
+// JSON -> structured Markdown summary converter.
+// Pure Rattle; cell counts are bounded through the core crate's proved
+// csv_cell_bounds_guard.
+
+use std::vec::Vec;
+
+use markitdown_rattle_core::{csv_cell_bounds_guard, md_escape_needed, utf8_lead_byte_len};
+
+use crate::util::{
+    clone_bytes, escape_md_cell, push_bytes, push_codepoint_utf8, trim_bytes, usize_max,
+};
+
+// -- CSV / TSV ----------------------------------------------------------------
+
+// Parse one RFC 4180 record starting at `i` (which points at the first
+// byte of the record). Returns (cells, next_index); next_index == len
+// means end of input. Quoted fields may contain the delimiter, newlines
+// and doubled-quote escapes.
+fn csv_parse_record(buf: &[u8], i: u64, delim: u8) -> (Vec<Vec<u8>>, u64) {
+    let mut cells: Vec<Vec<u8>> = vec![];
+    let mut cur: Vec<u8> = vec![];
+    let mut idx = i;
+    let n = buf.len() as u64;
+    loop {
+        if idx < n && buf[idx as usize] == 0x22 {
+            idx = idx.saturating_add(1);
+            loop {
+                if idx >= n {
+                    break;
+                }
+                let b = buf[idx as usize];
+                if b == 0x22 {
+                    if idx.saturating_add(1) < n && buf[(idx + 1) as usize] == 0x22 {
+                        cur.push(0x22);
+                        idx = idx.saturating_add(2);
+                        continue;
+                    }
+                    idx = idx.saturating_add(1);
+                    break;
+                }
+                cur.push(b);
+                idx = idx.saturating_add(1);
+            }
+        } else {
+            loop {
+                if idx >= n {
+                    break;
+                }
+                let b = buf[idx as usize];
+                if b == delim || b == 0x0A || b == 0x0D {
+                    break;
+                }
+                cur.push(b);
+                idx = idx.saturating_add(1);
+            }
+        }
+        cells.push(cur.clone());
+        cur = vec![];
+        if idx >= n {
+            break;
+        }
+        let b = buf[idx as usize];
+        if b == delim {
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        // newline: consume \r\n or \n and end the record
+        if b == 0x0D && idx.saturating_add(1) < n && buf[(idx + 1) as usize] == 0x0A {
+            idx = idx.saturating_add(2);
+        } else {
+            idx = idx.saturating_add(1);
+        }
+        break;
+    }
+    (cells, idx)
+}
+
+fn csv_display_cell(cell: Vec<u8>) -> Vec<u8> {
+    let t = trim_bytes(cell.as_slice());
+    let mut out: Vec<u8> = vec![];
+    let n = t.len() as u64;
+    let mut i = 0;
+    while i < n {
+        let b = t[i as usize];
+        // Proved Markdown control-char classification from the core crate.
+        if md_escape_needed(b) && b == 124 {
+            out.push(0x5C); // backslash before '|'
+            out.push(b'|');
+        } else if b == 0x0A {
+            out.push(0x20);
+        } else if b == 0x0D {
+            // skip
+        } else {
+            out.push(b);
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+#[partial]
+pub fn csv_to_markdown(buf: Vec<u8>, delim: u8) -> String {
+    let n = buf.len() as u64;
+    if n == 0 {
+        return "\n".to_owned();
+    }
+    let mut rows: Vec<Vec<Vec<u8>>> = vec![];
+    let mut i = 0;
+    // Skip a UTF-8 BOM.
+    if n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF {
+        i = 3;
+    }
+    loop {
+        if i >= n {
+            break;
+        }
+        // Proved row/col budget from markitdown_rattle_core.
+        let nrows: u32 = if rows.len() < 4294967295 { rows.len() as u32 } else { 4294967295 };
+        if !csv_cell_bounds_guard(nrows, 1, 10000, 256) {
+            break;
+        }
+        let (cells, next) = csv_parse_record(buf.as_slice(), i, delim);
+        i = next;
+        if cells.len() == 1 && cells[0].len() == 0 {
+            continue; // skip blank lines
+        }
+        let ncells: u32 = if cells.len() < 4294967295 { cells.len() as u32 } else { 4294967295 };
+        if csv_cell_bounds_guard(ncells, 1, 10000, 256) {
+            rows.push(cells);
+        }
+    }
+    if rows.len() == 0 {
+        return "\n".to_owned();
+    }
+    let mut cols = 0;
+    for r in rows.clone() {
+        if r.len() > cols {
+            cols = r.len();
+        }
+    }
+    // Width per column for alignment.
+    let mut grid: Vec<Vec<Vec<u8>>> = vec![];
+    for r in rows.clone() {
+        let mut padded: Vec<Vec<u8>> = vec![];
+        let mut c = 0;
+        while c < cols {
+            if c < r.len() {
+                padded.push(csv_display_cell(clone_bytes(r[c].as_slice())));
+            } else {
+                padded.push(b"".to_vec());
+            }
+            c = c.saturating_add(1);
+        }
+        grid.push(padded);
+    }
+    let mut widths: Vec<u64> = vec![];
+    let mut c = 0;
+    while c < cols {
+        let mut w = 0;
+        let mut ri = 0;
+        while ri < grid.len() {
+            let row = &grid[ri];
+            if c < row.len() {
+                let l = row[c].len() as u64;
+                if l > w {
+                    w = l;
+                }
+            }
+            ri = ri.saturating_add(1);
+        }
+        if w == 0 {
+            w = 1;
+        }
+        widths.push(w);
+        c = c.saturating_add(1);
+    }
+    let mut out: Vec<u8> = vec![];
+    let mut ri = 0;
+    while ri < grid.len() {
+        out.push(0x7C);
+        let mut c = 0;
+        while c < widths.len() as usize {
+            out.push(0x20);
+            let row = &grid[ri];
+            let ci = if c < row.len() {
+                c
+            } else if row.len() > 0 {
+                row.len().saturating_sub(1)
+            } else {
+                c
+            };
+            let empty_cell: Vec<u8> = Vec::new();
+            let cell = if ci < row.len() { &row[ci] } else { &empty_cell };
+            push_bytes(&mut out, cell);
+            let mut pad = widths[c].saturating_sub(cell.len() as u64);
+            while pad > 0 {
+                out.push(0x20);
+                pad = pad.saturating_sub(1);
+            }
+            out.push(0x20);
+            out.push(0x7C);
+            c = c.saturating_add(1);
+        }
+        out.push(0x0A);
+        if ri == 0 {
+            out.push(0x7C);
+            let mut c = 0;
+            while c < widths.len() as usize {
+                out.push(0x20);
+                let mut dashes = widths[c];
+                while dashes > 0 {
+                    out.push(0x2D);
+                    dashes = dashes.saturating_sub(1);
+                }
+                out.push(0x20);
+                out.push(0x7C);
+                c = c.saturating_add(1);
+            }
+            out.push(0x0A);
+        }
+        ri = ri.saturating_add(1);
+    }
+    String::from_utf8_lossy(out.as_slice()).to_string()
+}
+
+// -- JSON ---------------------------------------------------------------------
+
+// Minimal JSON scanner producing a flat summary: top-level object entries
+// become a two-column GFM table (key / value), arrays become bullets,
+// scalars become JSON text. Values are pretty-printed with indentation.
+
+fn json_skip_ws(buf: &[u8], mut i: u64) -> u64 {
+    let n = buf.len() as u64;
+    loop {
+        if i >= n {
+            break;
+        }
+        let b = buf[i as usize];
+        if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+            i = i.saturating_add(1);
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+// Parse a JSON string starting at the opening quote at index i; returns
+// (bytes, next). Escapes are decoded.
+fn json_parse_string(buf: &[u8], i: u64) -> (Vec<u8>, u64) {
+    let n = buf.len() as u64;
+    let mut out: Vec<u8> = vec![];
+    let mut idx = i.saturating_add(1);
+    loop {
+        if idx >= n {
+            break;
+        }
+        let b = buf[idx as usize];
+        idx = idx.saturating_add(1);
+        if b == 0x22 {
+            break;
+        }
+        if b == 0x5C && idx < n {
+            let e = buf[idx as usize];
+            idx = idx.saturating_add(1);
+            if e == 0x6E {
+                out.push(0x0A);
+            } else if e == 0x74 {
+                out.push(0x09);
+            } else if e == 0x72 {
+                out.push(0x0D);
+            } else if e == 0x75 {
+                // \uXXXX -> UTF-8 (BMP only; surrogate pairs approximated)
+                let mut cp: u64 = 0;
+                let mut k: u64 = 0;
+                while k < 4 && idx < n {
+                    let h = buf[idx as usize];
+                    idx = idx.saturating_add(1);
+                    let v = if h >= 0x30 && h <= 0x39 {
+                        (h - 0x30) as u64
+                    } else if h >= 0x61 && h <= 0x66 {
+                        (h - 0x61).saturating_add(10) as u64
+                    } else {
+                        0
+                    };
+                    cp = cp.saturating_mul(16).saturating_add(v);
+                    k = k.saturating_add(1);
+                }
+                let cp32: u32 = if cp < 4294967295 { cp as u32 } else { 4294967295 };
+                push_codepoint_utf8(&mut out, cp32);
+                continue;
+            } else {
+                out.push(e);
+            }
+            continue;
+        }
+        out.push(b);
+    }
+    (out, idx)
+}
+
+// Render a JSON value starting at index i; returns (markdown-ish text, next).
+fn json_render_value(buf: &[u8], i: u64, indent: u64) -> (String, u64) {
+    let j = json_skip_ws(buf, i);
+    let n = buf.len() as u64;
+    if j >= n {
+        return ("`null`".to_owned(), j);
+    }
+    let b = buf[j as usize];
+    if b == 0x22 {
+        let (s, next) = json_parse_string(buf, j);
+        let mut disp: Vec<u8> = vec![];
+        escape_md_cell(s.as_slice(), &mut disp);
+        return (format!("`{}`", String::from_utf8_lossy(disp.as_slice()).to_string()), next);
+    }
+    if b == 0x7B {
+        // object: nested table lines
+        let mut lines: Vec<String> = vec![];
+        let pad = b" ".to_vec();
+        let mut idx = j.saturating_add(1);
+        let mut first = true;
+        loop {
+            idx = json_skip_ws(buf, idx);
+            if idx >= n {
+                break;
+            }
+            if buf[idx as usize] == 0x7D {
+                idx = idx.saturating_add(1);
+                break;
+            }
+            if buf[idx as usize] == 0x22 {
+                let (key, next) = json_parse_string(buf, idx);
+                idx = json_skip_ws(buf, next);
+                if idx < n && buf[idx as usize] == 0x3A {
+                    idx = idx.saturating_add(1);
+                }
+                let (val, next) = json_render_value(buf, idx, indent.saturating_add(2));
+                idx = next;
+                let mut kbuf: Vec<u8> = vec![];
+                escape_md_cell(key.as_slice(), &mut kbuf);
+                let kdisp = String::from_utf8_lossy(kbuf.as_slice()).to_string();
+                let mut prefix = pad.clone();
+                let mut p = 0;
+                while p < indent.saturating_add(2) {
+                    prefix.push(0x20);
+                    p = p.saturating_add(1);
+                }
+                if first {
+                    lines.push(format!("{}**{}**: {}", String::from_utf8_lossy(prefix.as_slice()).to_string(), kdisp, val));
+                    first = false;
+                } else {
+                    lines.push(format!("{}- **{}**: {}", String::from_utf8_lossy(prefix.as_slice()).to_string(), kdisp, val));
+                }
+            } else {
+                idx = idx.saturating_add(1);
+            }
+        }
+        return (lines.join("\n"), idx);
+    }
+    if b == 0x5B {
+        // array: bullets
+        let mut lines: Vec<String> = vec![];
+        let mut idx = j.saturating_add(1);
+        loop {
+            idx = json_skip_ws(buf, idx);
+            if idx >= n {
+                break;
+            }
+            if buf[idx as usize] == 0x5D {
+                idx = idx.saturating_add(1);
+                break;
+            }
+            if buf[idx as usize] == 0x2C {
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            let prev_idx = idx;
+            let (val, next) = json_render_value(buf, idx, indent.saturating_add(2));
+            idx = if next > prev_idx { next } else { prev_idx.saturating_add(1) };
+            lines.push(format!("- {}", val));
+        }
+        return (lines.join("\n"), idx);
+    }
+    // scalar: copy until delimiter
+    let mut idx = j;
+    let mut disp: Vec<u8> = vec![];
+    loop {
+        if idx >= n {
+            break;
+        }
+        let c = buf[idx as usize];
+        if c == 0x2C || c == 0x7D || c == 0x5D {
+            break;
+        }
+        // Proved UTF-8 lead-byte classification: skip invalid lead bytes
+        // (0 means invalid) so the summary is always valid UTF-8.
+        let seqlen = utf8_lead_byte_len(c);
+        if seqlen == 0 && c >= 0x80 && !(c >= 0x80 && c <= 0xBF) {
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        disp.push(c);
+        idx = idx.saturating_add(1);
+    }
+    let t = trim_bytes(disp.as_slice()).to_vec();
+    let mut escaped: Vec<u8> = vec![];
+    escape_md_cell(t.as_slice(), &mut escaped);
+    (format!("`{}`", String::from_utf8_lossy(escaped.as_slice()).to_string()), idx)
+}
+
+#[partial]
+pub fn json_to_markdown(buf: Vec<u8>) -> String {
+    let mut out: Vec<u8> = vec![];
+    push_bytes(&mut out, b"# JSON");
+    out.push(0x0A);
+    out.push(0x0A);
+    let (body, _) = json_render_value(buf.as_slice(), 0, 0);
+    push_bytes(&mut out, body.as_bytes());
+    out.push(0x0A);
+    String::from_utf8_lossy(out.as_slice()).to_string()
+}
+
+#[test]
+fn csv_quoted_table() {
+    let csv = b"name,quote\n\"a,b\",\"say \"\"hi\"\"\"\n".to_vec();
+    let md = csv_to_markdown(csv, 0x2C);
+    assert!(md.contains("name"), "header");
+    assert!(md.contains("---"), "separator");
+    assert!(md.contains("a,b"), "quoted comma kept");
+}
+
+#[test]
+fn csv_tsv_and_bounds() {
+    let tsv = b"a\tb\n1\t2\n".to_vec();
+    let md = csv_to_markdown(tsv, 0x09);
+    assert!(md.contains("| a | b |"), "tsv header");
+    assert!(md.contains("| 1 | 2 |"), "tsv row");
+    // Pipe escaping inside cells.
+    let csv = b"x\na|b\n".to_vec();
+    let md = csv_to_markdown(csv, 0x2C);
+    assert!(md.contains("a\\|b"), "pipe escaped");
+}
+
+#[test]
+fn json_object_summary() {
+    let json = b"{\"name\": \"doc\", \"n\": 42, \"tags\": [\"a\", \"b\"]}".to_vec();
+    let md = json_to_markdown(json);
+    assert!(md.contains("**name**"), "key rendered");
+    assert!(md.contains("`42`"), "number rendered");
+    assert!(md.contains("- `\"a\"`") || md.contains("- `a`") || md.contains("`a`"), "array item");
+}

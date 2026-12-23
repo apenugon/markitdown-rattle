@@ -1,0 +1,20 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! RFC 1951 DEFLATE decompressor re-exported for the root binary. The core
+//! inflate implementation lives in `zip.rt` (tightly coupled to the ZIP
+//! central-directory walker); this module exposes it under the conventional
+//! `deflate` name and adds a small helper for raw-stream decompression used
+//! by the PDF text-layer extractor (FlateDecode content streams).
+
+use std::vec::Vec;
+
+use crate::zip::inflate;
+use crate::util::{clone_bytes, slice_from};
+
+/// Decompress a raw RFC 1951 DEFLATE stream (e.g. a PDF FlateDecode stream)
+/// into `max_out` bytes. Returns the decompressed bytes, or empty on error.
+#[partial]
+pub fn deflate_inflate(data: &[u8], max_out: usize) -> Vec<u8> {
+    inflate(data, max_out)
+}

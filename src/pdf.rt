@@ -1,0 +1,250 @@
+use std::string::String;
+use std::vec::Vec;
+
+use markitdown_rattle_core::pdf_xref_obj_bounds_guard;
+
+use crate::deflate::deflate_inflate;
+use crate::util::{find_subslice, push_bytes, slice_safe, trim_bytes, usize_max};
+
+// Pure-Rattle PDF text-layer extractor.
+// Scans objects for `stream ... endstream`, inflates FlateDecode streams
+// with the core crate's proved DEFLATE window guard, then parses the
+// BT/ET text operators (Tj, TJ, ', ") of every content stream.
+// Literal-string escapes \( \) \\ and octal \ddd are decoded.
+
+// Decode a PDF literal string body (between the parentheses). Handles
+// nested balanced parens and backslash escapes. Returns decoded bytes and
+// the index just past the closing paren.
+fn pdf_decode_literal(buf: &[u8], i: u64) -> (Vec<u8>, u64) {
+    let n = buf.len() as u64;
+    let mut out: Vec<u8> = vec![];
+    let mut idx = i.saturating_add(1); // skip '('
+    let mut depth = 1u64;
+    loop {
+        if idx >= n {
+            break;
+        }
+        let b = buf[idx as usize];
+        idx = idx.saturating_add(1);
+        if b == 0x28 {
+            depth = depth.saturating_add(1);
+            out.push(b);
+            continue;
+        }
+        if b == 0x29 {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                break;
+            }
+            out.push(b);
+            continue;
+        }
+        if b == 0x5C && idx < n {
+            let e = buf[idx as usize];
+            idx = idx.saturating_add(1);
+            if e == 0x6E {
+                out.push(0x0A);
+            } else if e == 0x74 {
+                out.push(0x09);
+            } else if e == 0x72 {
+                out.push(0x0D);
+            } else if e >= 0x30 && e <= 0x37 {
+                // octal escape: up to 3 digits
+                let mut val = (e - 0x30) as u64;
+                let mut k: u64 = 0;
+                while k < 2 && idx < n {
+                    let d = buf[idx as usize];
+                    if d >= 0x30 && d <= 0x37 {
+                        val = val.saturating_mul(8).saturating_add((d - 0x30) as u64);
+                        idx = idx.saturating_add(1);
+                        k = k.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if val <= 127 {
+                    out.push(val as u8);
+                }
+            } else {
+                out.push(e);
+            }
+            continue;
+        }
+        out.push(b);
+    }
+    (out, idx)
+}
+
+// Render the text-showing operators of one content stream as Markdown
+// paragraphs. Splits on T* / TD / Td line moves and ET.
+fn pdf_render_content(content: &[u8]) -> String {
+    let n = content.len() as u64;
+    let content: &[u8] = content;
+    let mut out: Vec<u8> = vec![];
+    let mut cur_line: Vec<u8> = vec![];
+    let flush = |out: &mut Vec<u8>, cur_line: &mut Vec<u8>| {
+        if cur_line.len() > 0 {
+            push_bytes(out, cur_line);
+            out.push(0x0A);
+            out.push(0x0A);
+            let mut i = 0;
+            while i < cur_line.len() {
+                cur_line[i] = 0;
+                i = i.saturating_add(1);
+            }
+        }
+    };
+    let mut i = 0;
+    while i < n {
+        // '(' literal string
+        if content[i as usize] == 0x28 {
+            let (s, next) = pdf_decode_literal(content, i);
+            push_bytes(&mut cur_line, &s);
+            i = next;
+            continue;
+        }
+        // Operators we recognize by their first byte patterns.
+        // Tj handled by the string branch above; here we detect:
+        //   T*  (54 2A), TJ (54 4A), Td/TD (54 64 / 54 44), ET (45 54),
+        //   ' (27), " (22), and [<string>...] TJ arrays (91 ... 93).
+        let b = content[i as usize];
+        if b == 0x54 && i.saturating_add(1) < n {
+            let b1 = content[(i + 1) as usize];
+            if b1 == 0x2A {
+                // T*
+                flush(&mut out, &mut cur_line);
+                i = i.saturating_add(2);
+                continue;
+            }
+            if b1 == 0x64 || b1 == 0x44 {
+                // Td / TD: numeric args then operator; treat as line break
+                flush(&mut out, &mut cur_line);
+                i = i.saturating_add(2);
+                continue;
+            }
+        }
+        if b == 0x45 && i.saturating_add(1) < n && content[(i + 1) as usize] == 0x54 {
+            // ET
+            flush(&mut out, &mut cur_line);
+            i = i.saturating_add(2);
+            continue;
+        }
+        if b == 0x27 {
+            // ' operator: newline then show the preceding string (already
+            // flushed by any string; just add a break)
+            flush(&mut out, &mut cur_line);
+            i = i.saturating_add(1);
+            continue;
+        }
+        // Skip other bytes (numbers, names, operators).
+        i = i.saturating_add(1);
+    }
+    flush(&mut out, &mut cur_line);
+    if out.len() == 0 {
+        return "".to_owned();
+    }
+    String::from_utf8_lossy(out.as_slice()).to_string()
+}
+
+// Extract the text layer of a PDF file.
+#[partial]
+pub fn pdf_to_markdown(buf: Vec<u8>) -> String {
+    let n = buf.len() as u64;
+    let mut out: Vec<u8> = vec![];
+    push_bytes(&mut out, b"# PDF Text");
+    out.push(0x0A);
+    out.push(0x0A);
+    let mut i = 0;
+    let mut pages = 0u64;
+    while i < n {
+        // Find "stream" keyword.
+        if i.saturating_add(6) <= n
+            && buf[i as usize] == 0x73
+            && buf[(i + 1) as usize] == 0x74
+            && buf[(i + 2) as usize] == 0x72
+            && buf[(i + 3) as usize] == 0x65
+            && buf[(i + 4) as usize] == 0x61
+            && buf[(i + 5) as usize] == 0x6D
+        {
+            // Skip "stream\r\n" or "stream\n".
+            let mut s = i.saturating_add(6);
+            if s < n && buf[s as usize] == 0x0D {
+                s = s.saturating_add(1);
+            }
+            if s < n && buf[s as usize] == 0x0A {
+                s = s.saturating_add(1);
+            }
+            // Find "endstream".
+            let mut e = s;
+            let mut found_end = false;
+            while e.saturating_add(9) <= n {
+                if buf[e as usize] == 0x65
+                    && buf[(e + 1) as usize] == 0x6E
+                    && buf[(e + 2) as usize] == 0x64
+                    && buf[(e + 3) as usize] == 0x73
+                    && buf[(e + 4) as usize] == 0x74
+                    && buf[(e + 5) as usize] == 0x72
+                    && buf[(e + 6) as usize] == 0x65
+                    && buf[(e + 7) as usize] == 0x61
+                    && buf[(e + 8) as usize] == 0x6D
+                {
+                    found_end = true;
+                    break;
+                }
+                e = e.saturating_add(1);
+            }
+            if !found_end {
+                i = i.saturating_add(6);
+                continue;
+            }
+            let e_clamped = if e >= s { e } else { s };
+            let raw = slice_safe(buf.as_slice(), s as usize, e_clamped as usize);
+            // Check for FlateDecode in the preceding object dictionary.
+            let window = if i > 512 { i - 512 } else { 0 };
+            let dict = slice_safe(buf.as_slice(), window as usize, i as usize);
+            let is_flate = find_subslice(dict, b"FlateDecode") != usize_max();
+            // Proved stream bounds from markitdown_rattle_core: object stream
+            // must fit inside the file with a 64 MB hard ceiling.
+            let stream_len = if e_clamped >= s { e_clamped - s } else { 0 };
+            if !pdf_xref_obj_bounds_guard(n, i as u64, stream_len as u64) {
+                i = e.saturating_add(9);
+                continue;
+            }
+            let data: Vec<u8> = if is_flate {
+                deflate_inflate(raw, 16_000_000)
+            } else {
+                raw.to_vec()
+            };
+            if data.len() > 0 {
+                let text = pdf_render_content(data.as_slice());
+                if trim_bytes(text.as_bytes()).len() > 0 {
+                    pages = pages.saturating_add(1);
+                    push_bytes(&mut out, text.as_bytes());
+                }
+            }
+            i = e.saturating_add(9);
+            continue;
+        }
+        i = i.saturating_add(1);
+    }
+    if pages == 0 {
+        push_bytes(&mut out, b"*(no extractable text layer)*");
+        out.push(0x0A);
+    }
+    String::from_utf8_lossy(out.as_slice()).to_string()
+}
+
+#[test]
+fn pdf_literal_string_escapes() {
+    let lit = b"(hello \\(world\\)) rest".to_vec();
+    let (s, _) = pdf_decode_literal(lit.as_slice(), 0);
+    assert_eq!(String::from_utf8(s).unwrap(), "hello (world)");
+}
+
+#[test]
+fn pdf_content_text_ops() {
+    let content = b"BT /F1 12 Tf (Hello PDF) Tj T* (Second line) Tj ET".to_vec();
+    let md = pdf_render_content(content.as_slice());
+    assert!(md.contains("Hello PDF"), "first line");
+    assert!(md.contains("Second line"), "second line");
+}

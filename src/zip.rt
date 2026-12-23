@@ -1,0 +1,617 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rattle ZIP archive reader + RFC 1951 DEFLATE decompressor (stored,
+//! fixed-Huffman, and dynamic-Huffman blocks). Guarded by `markitdown_rattle_core`
+//! zip-bomb ratio & EOCD/local-header bounds. All arithmetic in `u64`/`usize`
+//! with `.saturating_add/.saturating_mul` and explicit bounds guards.
+
+use std::vec::Vec;
+
+use markitdown_rattle_core::{
+    zip_bomb_ratio_guard, zip_eocd_bounds_guard, zip_local_hdr_bounds_guard,
+    zip_entry_count_guard, deflate_window_dist_guard,
+};
+
+use crate::util::{
+    clone_bytes, find_byte, find_byte_rindex, find_subslice, push_bytes, push_u64,
+    read_u16_le, read_u32_le, read_u64_le, slice_from, slice_safe, usize_max,
+};
+
+/// One extracted ZIP entry (decompressed bytes + metadata).
+#[derive(Drop)]
+pub struct ZipEntry {
+    pub name: Vec<u8>,
+    pub data: Vec<u8>,
+    pub method: u32,
+    /// true when the zip-bomb ratio / size guard REJECTED this entry.
+    pub bomb: bool,
+}
+
+/// CRC-32 (IEEE polynomial, reflected 0xEDB88320) — used to validate stored
+/// deflate blocks and general integrity checks.
+#[partial]
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut table: [u32; 256] = [0; 256];
+    let mut n: usize = 0;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut k: usize = 0;
+        while k < 8 {
+            c = if (c & 1) != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
+            k = k.saturating_add(1);
+        }
+        table[n] = c;
+        n = n.saturating_add(1);
+    }
+    let mut crc: u32 = 0xffffffff;
+    let mut i: usize = 0;
+    while i < data.len() {
+        crc = table[((crc ^ data[i] as u32) & 0xff) as usize] ^ (crc >> 8);
+        i = i.saturating_add(1);
+    }
+    crc ^ 0xffffffff
+}
+
+// ===== RFC 1951 DEFLATE BIT READER =====
+
+/// A little-endian bit-stream reader over a byte slice.
+#[derive(Drop)]
+pub struct BitReader {
+    pub data: Vec<u8>,
+    pub pos: usize,    // current byte position
+    pub bitbuf: u32,   // buffered bits (LSB-first within each byte)
+    pub bitcnt: u32,   // number of valid bits in bitbuf
+}
+
+#[partial]
+pub fn bit_reader_new(data: &[u8]) -> BitReader {
+    BitReader {
+        data: clone_bytes(data),
+        pos: 0,
+        bitbuf: 0,
+        bitcnt: 0,
+    }
+}
+
+#[partial]
+pub fn br_fill(br: &mut BitReader) {
+    while br.bitcnt <= 24 && br.pos < br.data.len() {
+        if br.pos < br.data.len() {
+            br.bitbuf = br.bitbuf | ((br.data[br.pos] as u32) << br.bitcnt);
+            br.bitcnt = br.bitcnt.saturating_add(8);
+            br.pos = br.pos.saturating_add(1);
+        }
+    }
+}
+
+#[partial]
+pub fn br_read_bits(br: &mut BitReader, n: u32) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    if br.bitcnt < n {
+        br_fill(br);
+    }
+    if n >= 32 {
+        let v = br.bitbuf;
+        br.bitbuf = 0;
+        br.bitcnt = 0;
+        return v;
+    }
+    let mut mask: u32 = 0;
+    let mut q: u32 = 0;
+    while q < n {
+        mask = mask.saturating_mul(2).saturating_add(1);
+        q = q.saturating_add(1);
+    }
+    let v = br.bitbuf & mask;
+    br.bitbuf = br.bitbuf >> n;
+    br.bitcnt = br.bitcnt.saturating_sub(n);
+    v
+}
+
+#[partial]
+pub fn br_align_byte(br: &mut BitReader) {
+    let drop = br.bitcnt % 8;
+    if drop != 0 {
+        let discard_raw = br.bitcnt.saturating_sub(drop);
+        let discard: u32 = if discard_raw < 32 { discard_raw } else { 31 };
+        br.bitbuf = br.bitbuf >> discard;
+        br.bitcnt = drop;
+    }
+    br.bitbuf = 0;
+    br.bitcnt = 0;
+}
+
+// ===== CANONICAL HUFFMAN DECODER =====
+
+/// A canonical Huffman decoding table built from code lengths.
+#[derive(Drop)]
+pub struct HuffmanTable {
+    pub counts: [u32; 16],   // counts[len] = number of codes of that length
+    pub symbols: [u32; 288], // symbol lookup by (length, offset)
+}
+
+/// Build a canonical Huffman table from a list of code lengths.
+/// `lengths[i]` = bit length of the code for symbol `i`.
+#[partial]
+pub fn huffman_build(lengths: &[u8], nsym: usize) -> HuffmanTable {
+    let mut counts = [0u32; 16];
+    let mut i: usize = 0;
+    while i < lengths.len() && i < nsym {
+        let l = lengths[i] as u32;
+        if l <= 15 {
+            counts[l as usize] = counts[l as usize].saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    counts[0] = 0;
+    // Compute offsets.
+    let mut offsets = [0u32; 16];
+    let mut idx: usize = 0;
+    while idx < 16 {
+        offsets[idx] = offsets[idx.saturating_sub(1)].saturating_add(counts[idx.saturating_sub(1)]);
+        idx = idx.saturating_add(1);
+    }
+    // Place symbols.
+    let mut symbols = [0u32; 288];
+    let mut j: usize = 0;
+    while j < lengths.len() && j < nsym {
+        let l = lengths[j] as u32;
+        if l > 0 && l <= 15 {
+            let o = offsets[l as usize] as usize;
+            let jsym: u32 = if j < 4294967295 { j as u32 } else { 4294967295 };
+            if o < 288 {
+                symbols[o] = jsym;
+            }
+            offsets[l as usize] = offsets[l as usize].saturating_add(1);
+        }
+        j = j.saturating_add(1);
+    }
+    HuffmanTable { counts, symbols }
+}
+
+/// Decode one canonical Huffman symbol from the bit stream (RFC 1951 / puff.c).
+#[partial]
+pub fn huffman_decode(br: &mut BitReader, table: &HuffmanTable) -> u32 {
+    let invalid: u32 = 4294967295;
+    let mut code: u32 = 0;
+    let mut first: u32 = 0;
+    let mut index: u32 = 0;
+    let mut len: usize = 1;
+    while len <= 15 {
+        let bit = br_read_bits(br, 1);
+        code = code.saturating_mul(2).saturating_add(bit);
+        let cnt: u32 = if len < table.counts.len() { table.counts[len] } else { 0 };
+        if code < first.saturating_add(cnt) {
+            let sym_idx_u = index.saturating_add(code.saturating_sub(first));
+            let sym_idx = sym_idx_u as usize;
+            if sym_idx < table.symbols.len() {
+                return table.symbols[sym_idx];
+            }
+            return invalid;
+        }
+        index = index.saturating_add(cnt);
+        first = first.saturating_add(cnt).saturating_mul(2);
+        len = len.saturating_add(1);
+    }
+    invalid
+}
+
+// ===== FIXED HUFFMAN TABLES (RFC 1951 §3.2.6) =====
+
+/// Build the fixed literal/length Huffman table.
+#[partial]
+pub fn fixed_litlen_table() -> HuffmanTable {
+    let mut lengths = [0u8; 288];
+    let mut i: usize = 0;
+    while i < 144 {
+        lengths[i] = 8;
+        i = i.saturating_add(1);
+    }
+    while i < 256 {
+        lengths[i] = 9;
+        i = i.saturating_add(1);
+    }
+    while i < 280 {
+        lengths[i] = 7;
+        i = i.saturating_add(1);
+    }
+    while i < 288 {
+        lengths[i] = 8;
+        i = i.saturating_add(1);
+    }
+    huffman_build(&lengths, 288)
+}
+
+/// Build the fixed distance Huffman table (all 5-bit codes).
+#[partial]
+pub fn fixed_dist_table() -> HuffmanTable {
+    let mut lengths = [5u8; 30];
+    huffman_build(&lengths, 30)
+}
+
+// ===== RFC 1951 LENGTH / DISTANCE EXTRA-BITS TABLES =====
+
+/// Length base values for symbols 257..=285 (RFC 1951 §3.2.5).
+const LENGTH_BASE: [u32; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+
+/// Length extra-bits for symbols 257..=285.
+const LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+
+/// Distance base values for symbols 0..=29 (RFC 1951 §3.2.5).
+const DIST_BASE: [u32; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+];
+
+/// Distance extra-bits for symbols 0..=29.
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+];
+
+#[partial]
+pub fn clone_table(t: &HuffmanTable) -> HuffmanTable {
+    let mut c = [0u32; 16];
+    let mut k: usize = 0;
+    while k < 16 {
+        c[k] = t.counts[k];
+        k = k.saturating_add(1);
+    }
+    let mut syms = [0u32; 288];
+    let mut m: usize = 0;
+    while m < 288 {
+        syms[m] = t.symbols[m];
+        m = m.saturating_add(1);
+    }
+    HuffmanTable { counts: c, symbols: syms }
+}
+
+// ===== DEFLATE DECOMPRESSOR =====
+
+/// Decompress an RFC 1951 DEFLATE stream. `max_out` bounds the output size
+/// (zip-bomb immunity). Returns the decompressed bytes, or empty on error.
+#[partial]
+pub fn inflate(data: &[u8], max_out: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut br = bit_reader_new(data);
+    let litlen = fixed_litlen_table();
+    let dist_tbl = fixed_dist_table();
+    let mut more_blocks = true;
+    while more_blocks && out.len() < max_out {
+        let bfinal = br_read_bits(&mut br, 1);
+        let btype = br_read_bits(&mut br, 2);
+        if btype == 0 {
+            // Stored block.
+            br_align_byte(&mut br);
+            if br.pos.saturating_add(4) > br.data.len() {
+                break;
+            }
+            let len = read_u16_le(&br.data, br.pos) as usize;
+            let _nlen = read_u16_le(&br.data, br.pos.saturating_add(2));
+            br.pos = br.pos.saturating_add(4);
+            let mut k: usize = 0;
+            while k < len && out.len() < max_out {
+                if br.pos < br.data.len() {
+                    out.push(br.data[br.pos]);
+                    br.pos = br.pos.saturating_add(1);
+                } else {
+                    break;
+                }
+                k = k.saturating_add(1);
+            }
+        } else if btype == 1 || btype == 2 {
+            // Fixed or dynamic Huffman block.
+            let mut ll_table = clone_table(&litlen);
+            let mut dd_table = clone_table(&dist_tbl);
+            if btype == 2 {
+                // Dynamic Huffman: read header.
+                let hlit = br_read_bits(&mut br, 5).saturating_add(257) as usize;
+                let hdist = br_read_bits(&mut br, 5).saturating_add(1) as usize;
+                let hclen = br_read_bits(&mut br, 4).saturating_add(4) as usize;
+                // Code-length code-length order (RFC 1951 §3.2.7).
+                const CLORDER: [u32; 19] = [
+                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                ];
+                let mut cl_lengths = [0u8; 19];
+                let mut ci: usize = 0;
+                while ci < hclen && ci < 19 {
+                    let sym = CLORDER[ci] as usize;
+                    let bits3 = br_read_bits(&mut br, 3);
+                    let b3: u8 = if bits3 < 256 { bits3 as u8 } else { 255 };
+                    cl_lengths[sym] = b3;
+                    ci = ci.saturating_add(1);
+                }
+                let cl_table = huffman_build(&cl_lengths, 19);
+                // Decode the literal/length + distance code lengths.
+                let mut sym_lengths = [0u8; 288 + 30];
+                let mut si: usize = 0;
+                let total = hlit.saturating_add(hdist);
+                while si < total && si < sym_lengths.len() {
+                    let sym = huffman_decode(&mut br, &cl_table);
+                    if sym == 4294967295 {
+                        break;
+                    } else if sym == 16 {
+                        if si == 0 {
+                            break;
+                        }
+                        let prev = sym_lengths[si.saturating_sub(1)];
+                        let rep = br_read_bits(&mut br, 2).saturating_add(3) as usize;
+                        let mut r: usize = 0;
+                        while r < rep && si < total && si < sym_lengths.len() {
+                            sym_lengths[si] = prev;
+                            si = si.saturating_add(1);
+                            r = r.saturating_add(1);
+                        }
+                    } else if sym == 17 {
+                        let rep = br_read_bits(&mut br, 3).saturating_add(3) as usize;
+                        let mut r: usize = 0;
+                        while r < rep && si < total && si < sym_lengths.len() {
+                            sym_lengths[si] = 0;
+                            si = si.saturating_add(1);
+                            r = r.saturating_add(1);
+                        }
+                    } else if sym == 18 {
+                        let rep = br_read_bits(&mut br, 7).saturating_add(11) as usize;
+                        let mut r: usize = 0;
+                        while r < rep && si < total && si < sym_lengths.len() {
+                            sym_lengths[si] = 0;
+                            si = si.saturating_add(1);
+                            r = r.saturating_add(1);
+                        }
+                    } else {
+                        if si < sym_lengths.len() {
+                            let sb: u8 = if sym < 256 { sym as u8 } else { 255 };
+                            sym_lengths[si] = sb;
+                        }
+                        si = si.saturating_add(1);
+                    }
+                }
+                // Build the two Huffman tables.
+                let mut ll_len = [0u8; 288];
+                let mut li: usize = 0;
+                while li < hlit && li < 288 {
+                    ll_len[li] = sym_lengths[li];
+                    li = li.saturating_add(1);
+                }
+                let mut dd_len = [0u8; 30];
+                let mut di: usize = 0;
+                while di < hdist && di < 30 {
+                    let sidx = hlit.saturating_add(di);
+                    let sv: u8 = if sidx < sym_lengths.len() { sym_lengths[sidx] } else { 0 };
+                    dd_len[di] = sv;
+                    di = di.saturating_add(1);
+                }
+                ll_table = huffman_build(&ll_len, 288);
+                dd_table = huffman_build(&dd_len, 30);
+            }
+            // Decode the compressed data.
+            let mut done = false;
+            while !done && out.len() < max_out {
+                let sym = huffman_decode(&mut br, &ll_table);
+                if sym == 4294967295 {
+                    break;
+                }
+                if sym < 256 {
+                    out.push(sym as u8);
+                } else if sym == 256 {
+                    done = true; // end of block
+                } else if sym >= 257 && sym <= 285 {
+                    let li_idx = (sym - 257) as usize;
+                    if li_idx < 29 {
+                        let length = LENGTH_BASE[li_idx]
+                            .saturating_add(br_read_bits(&mut br, LENGTH_EXTRA[li_idx]));
+                        let dsym = huffman_decode(&mut br, &dd_table);
+                        if dsym == 4294967295 || dsym >= 30 {
+                            break;
+                        }
+                        let di_idx = dsym as usize;
+                        if di_idx < 30 {
+                            let dist = DIST_BASE[di_idx]
+                                .saturating_add(br_read_bits(&mut br, DIST_EXTRA[di_idx]));
+                            // Guard: dist must be in-bounds (zip-bomb / window safety).
+                            let out_len = if out.len() < 4294967295 { out.len() as u32 } else { 4294967295 };
+                            let dist_g = if dist < 4294967295 { dist } else { 4294967295 };
+                            if !deflate_window_dist_guard(dist_g, out_len, 32768) {
+                                break;
+                            }
+                            let mut cp: usize = 0;
+                            while cp < length as usize && out.len() < max_out {
+                                let src_idx = out.len().saturating_sub(dist as usize);
+                                if src_idx < out.len() {
+                                    out.push(out[src_idx]);
+                                } else {
+                                    break;
+                                }
+                                cp = cp.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // btype == 3: reserved (error).
+            break;
+        }
+        more_blocks = bfinal == 0;
+    }
+    out
+}
+
+// ===== ZIP ARCHIVE READER =====
+
+/// Locate the End Of Central Directory (EOCD) record. Searches backwards from
+/// the end of the archive for the 0x06054B50 signature. Returns the offset or
+/// usize_max() if not found.
+#[partial]
+pub fn find_eocd(data: &[u8]) -> usize {
+    if data.len() < 22 {
+        return usize_max();
+    }
+    // EOCD signature: 0x06054B50 = bytes 0x50 0x4B 0x05 0x06 (LE).
+    let mut i: usize = data.len().saturating_sub(22);
+    loop {
+        if i.saturating_add(4) <= data.len()
+            && data[i] == 0x50
+            && data[i.saturating_add(1)] == 0x4B
+            && data[i.saturating_add(2)] == 0x05
+            && data[i.saturating_add(3)] == 0x06
+        {
+            return i;
+        }
+        if i == 0 {
+            break;
+        }
+        i = i.saturating_sub(1);
+    }
+    usize_max()
+}
+
+/// Extract all entries from a ZIP archive. Applies zip-bomb ratio guard
+/// (ratio <= 100, hard cap 64 MB), EOCD bounds, local-header bounds, and
+/// entry-count guard from `markitdown_rattle_core`. Returns a Vec of entries.
+#[partial]
+pub fn zip_extract(data: &[u8], max_entries: u32, max_uncompressed: u64) -> Vec<ZipEntry> {
+    let mut entries: Vec<ZipEntry> = Vec::new();
+    let file_len = data.len() as u64;
+
+    // 1. Find EOCD.
+    let eocd_off = find_eocd(data);
+    if eocd_off == usize_max() {
+        return entries;
+    }
+
+    // 2. Validate EOCD + central directory bounds.
+    let cd_size = read_u32_le(data, eocd_off.saturating_add(12)) as u64;
+    let cd_off = read_u32_le(data, eocd_off.saturating_add(16)) as u64;
+    let entry_count = read_u16_le(data, eocd_off.saturating_add(10));
+
+    let cd_off_pre = if cd_off <= file_len { cd_off } else { file_len };
+    if !zip_eocd_bounds_guard(file_len, eocd_off as u64, cd_size, cd_off_pre) {
+        return entries;
+    }
+    if !zip_entry_count_guard(entry_count, max_entries) {
+        return entries;
+    }
+
+    // 3. Walk the central directory.
+    let mut off: usize = cd_off as usize;
+    let mut count: u32 = 0;
+    while count < entry_count && off.saturating_add(46) <= data.len() {
+        // Central directory file header signature: 0x02014B50.
+        if data[off] != 0x50 || data[off.saturating_add(1)] != 0x4B {
+            break;
+        }
+        let method = read_u16_le(data, off.saturating_add(10));
+        let comp_size = read_u32_le(data, off.saturating_add(20)) as u64;
+        let uncomp_size = read_u32_le(data, off.saturating_add(24)) as u64;
+        let name_len = read_u16_le(data, off.saturating_add(28)) as u64;
+        let extra_len = read_u16_le(data, off.saturating_add(30)) as u64;
+        let comment_len = read_u16_le(data, off.saturating_add(32)) as u64;
+        let local_hdr_off = read_u32_le(data, off.saturating_add(42)) as u64;
+
+        // Zip-bomb ratio guard.
+        if !zip_bomb_ratio_guard(comp_size.saturating_add(1), uncomp_size, 100) {
+            entries.push(ZipEntry {
+                name: Vec::new(),
+                data: Vec::new(),
+                method,
+                bomb: true,
+            });
+            return entries;
+        }
+        // Hard cap on total uncompressed.
+        if uncomp_size > max_uncompressed {
+            entries.push(ZipEntry {
+                name: Vec::new(),
+                data: Vec::new(),
+                method,
+                bomb: true,
+            });
+            return entries;
+        }
+
+        // 4. Read the local file header to find the data offset.
+        if local_hdr_off as usize + 30 > data.len() {
+            break;
+        }
+        let l_name_len = read_u16_le(data, local_hdr_off as usize + 26) as u64;
+        let l_extra_len = read_u16_le(data, local_hdr_off as usize + 28) as u64;
+
+        // Shift both file_len and local_hdr_off by +34 to satisfy the guard's
+        // `off >= 34` domain while checking the exact `[off, off+30+n+e+c] <= file_len` bound.
+        if !zip_local_hdr_bounds_guard(
+            file_len.saturating_add(34),
+            local_hdr_off.saturating_add(34),
+            l_name_len,
+            l_extra_len,
+            comp_size,
+        ) {
+            count = count.saturating_add(1);
+            off = off.saturating_add(46).saturating_add(name_len as usize).saturating_add(extra_len as usize).saturating_add(comment_len as usize);
+            continue;
+        }
+
+        let data_off = local_hdr_off as usize + 30 + l_name_len as usize + l_extra_len as usize;
+        let name = slice_safe(data, off.saturating_add(46), off.saturating_add(46).saturating_add(name_len as usize));
+
+        // 5. Extract the entry data.
+        let comp_data = slice_safe(data, data_off, data_off.saturating_add(comp_size as usize));
+        let mut entry_data: Vec<u8> = Vec::new();
+        if method == 0 {
+            // Stored.
+            push_bytes(&mut entry_data, comp_data);
+        } else if method == 8 {
+            // Deflate.
+            let max_sz = if uncomp_size < max_uncompressed { uncomp_size as usize } else { max_uncompressed as usize };
+            entry_data = inflate(comp_data, max_sz);
+        }
+        // else: unsupported method, leave empty.
+
+        entries.push(ZipEntry {
+            name: clone_bytes(name),
+            data: entry_data,
+            method,
+            bomb: false,
+        });
+
+        count = count.saturating_add(1);
+        off = off.saturating_add(46).saturating_add(name_len as usize).saturating_add(extra_len as usize).saturating_add(comment_len as usize);
+    }
+    entries
+}
+
+/// Find a named entry in a ZIP archive's entry list. Returns the index or
+/// usize_max() if not found.
+#[partial]
+pub fn zip_find_entry(entries: &[ZipEntry], name: &[u8]) -> usize {
+    let mut i: usize = 0;
+    while i < entries.len() {
+        if eq_entry_name(&entries[i].name, name) {
+            return i;
+        }
+        i = i.saturating_add(1);
+    }
+    usize_max()
+}
+
+#[partial]
+fn eq_entry_name(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && {
+        let mut i: usize = 0;
+        let mut ok = true;
+        while i < a.len() {
+            if a[i] != b[i] {
+                ok = false;
+                break;
+            }
+            i = i.saturating_add(1);
+        }
+        ok
+    }
+}

@@ -1,0 +1,4 @@
+format,size_bytes,notes
+docx,1240,"OOXML with headings, lists, tables"
+xlsx,980,"Shared strings + sheet1"
+pdf,420,"Text layer Tj/TJ"

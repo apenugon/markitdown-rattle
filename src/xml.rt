@@ -1,0 +1,326 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Minimal pure-Rattle XML scanner shared by the DOCX / XLSX / PPTX / HTML /
+//! PDF extractors. Walks an XML/HTML byte stream, tracks element nesting depth,
+//! rejects DOCTYPE/ENTITY (XXE / billion-laughs) via the core guard, and
+//! extracts element text + attributes with entity decoding. All arithmetic in
+//! `usize` with explicit `if idx < buf.len()` guards.
+
+use std::vec::Vec;
+
+use markitdown_rattle_core::{
+    xml_doctype_xxe_reject_guard, xml_nesting_depth_guard, xml_entity_expansion_guard,
+};
+
+use crate::util::{
+    clone_bytes, decode_xml_text, find_byte, find_subslice, push_bytes, slice_from,
+    slice_safe, starts_with, to_lower, trim_bytes, usize_max,
+};
+
+/// Maximum XML nesting depth (stack-overflow immunity, proved by core guard).
+pub const MAX_DEPTH: u32 = 512;
+
+/// Maximum entity-expanded byte budget (billion-laughs immunity).
+pub const MAX_EXPANDED: usize = 16_000_000;
+
+/// A scanned XML element occurrence.
+pub struct XmlEvent {
+    pub kind: u32, // 0 = open tag, 1 = close tag, 2 = text, 3 = self-closing
+    pub name: Vec<u8>,
+    pub text: Vec<u8>,
+    pub depth: u32,
+}
+
+/// Check whether an XML document contains a dangerous `<!DOCTYPE` / `<!ENTITY`
+/// declaration. Returns true if the document should be REJECTED (XXE /
+/// billion-laughs risk). Uses the core `xml_doctype_xxe_reject_guard`.
+#[partial]
+pub fn xml_has_dangerous_doctype(xml: &[u8]) -> bool {
+    // Scan for "<!" declarations.
+    let mut i: usize = 0;
+    while i < xml.len() {
+        if xml[i] == b'<' && i.saturating_add(1) < xml.len() && xml[i.saturating_add(1)] == b'!' {
+            // Could be <!DOCTYPE or <!ENTITY.
+            let rest = slice_from(xml, i);
+            if starts_with(rest, b"<!DOCTYPE") || starts_with(rest, b"<!doctype") {
+                // Check for internal entity or external id within the declaration.
+                let gt = find_byte(rest, b'>');
+                if gt != usize_max() {
+                    let decl = slice_safe(rest, 0, gt.saturating_add(1));
+                    let has_entity = find_subslice(decl, b"ENTITY") != usize_max()
+                        || find_subslice(decl, b"entity") != usize_max();
+                    let has_external = find_subslice(decl, b"SYSTEM") != usize_max()
+                        || find_subslice(decl, b"PUBLIC") != usize_max()
+                        || find_subslice(decl, b"system") != usize_max()
+                        || find_subslice(decl, b"public") != usize_max();
+                    // Reject if DOCTYPE + (entity || external id).
+                    if !xml_doctype_xxe_reject_guard(true, has_entity, has_external) {
+                        return true;
+                    }
+                }
+            }
+            if starts_with(rest, b"<!ENTITY") || starts_with(rest, b"<!entity") {
+                // Bare entity declaration outside DOCTYPE: reject.
+                return true;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// Count the maximum element nesting depth in an XML document. Returns the
+/// peak depth (for the core `xml_nesting_depth_guard`).
+#[partial]
+pub fn xml_max_nesting_depth(xml: &[u8]) -> u32 {
+    let mut depth: u32 = 0;
+    let mut max_depth: u32 = 0;
+    let mut i: usize = 0;
+    while i < xml.len() {
+        if xml[i] == b'<' {
+            let rest = slice_from(xml, i);
+            if rest.len() == 0 {
+                i = i.saturating_add(1);
+                continue;
+            }
+            // Skip comments <!-- ... -->.
+            if starts_with(rest, b"<!--") {
+                let end = find_subslice(rest, b"-->");
+                if end != usize_max() {
+                    i = i.saturating_add(end).saturating_add(3);
+                    continue;
+                }
+            }
+            // Skip processing instructions <?...?>.
+            if i.saturating_add(1) < xml.len() && xml[i.saturating_add(1)] == b'?' {
+                let end = find_subslice(rest, b"?>");
+                if end != usize_max() {
+                    i = i.saturating_add(end).saturating_add(2);
+                    continue;
+                }
+            }
+            // Skip declarations <!...>.
+            if i.saturating_add(1) < xml.len() && xml[i.saturating_add(1)] == b'!' {
+                let end = find_byte(rest, b'>');
+                if end != usize_max() {
+                    i = i.saturating_add(end).saturating_add(1);
+                    continue;
+                }
+            }
+            // Close tag </...>?
+            if i.saturating_add(1) < xml.len() && xml[i.saturating_add(1)] == b'/' {
+                let gt = find_byte(rest, b'>');
+                if gt != usize_max() {
+                    if depth > 0 {
+                        depth = depth.saturating_sub(1);
+                    }
+                    i = i.saturating_add(gt).saturating_add(1);
+                    continue;
+                }
+            }
+            // Open or self-closing tag <...>?
+            let gt = find_byte(rest, b'>');
+            if gt != usize_max() {
+                let gidx: usize = if gt >= 1 { gt - 1 } else { 0 };
+                let self_closing = gt >= 2 && gidx < rest.len() && rest[gidx] == b'/';
+                if !self_closing {
+                    depth = depth.saturating_add(1);
+                    if depth > max_depth {
+                        max_depth = depth;
+                    }
+                }
+                i = i.saturating_add(gt).saturating_add(1);
+                continue;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    max_depth
+}
+
+/// Extract the text content of the FIRST occurrence of `<tag>...</tag>` in
+/// `xml`, decoding character entities and bounded by `max_text` bytes.
+/// Returns the decoded text (empty if not found).
+#[partial]
+pub fn xml_extract_text(xml: &[u8], tag: &[u8], max_text: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    // Build "<tag".
+    let mut open: Vec<u8> = Vec::new();
+    open.push(b'<');
+    push_bytes(&mut open, tag);
+    let open_start = find_subslice(xml, open.as_slice());
+    if open_start == usize_max() {
+        return out;
+    }
+    // Verify the char after "<tag" is a delimiter (space, '>', '/').
+    let after = open_start.saturating_add(open.len());
+    if after >= xml.len() {
+        return out;
+    }
+    let delim = xml[after];
+    if delim != b' ' && delim != b'>' && delim != b'/' && delim != b'\t' && delim != b'\r' && delim != b'\n' {
+        return out;
+    }
+    // Skip past the '>' that ends the open tag.
+    let gt = find_byte(slice_from(xml, after), b'>');
+    if gt == usize_max() {
+        return out;
+    }
+    let text_start = after.saturating_add(gt).saturating_add(1);
+    // Find "</tag>".
+    let mut close: Vec<u8> = Vec::new();
+    close.push(b'<');
+    close.push(b'/');
+    push_bytes(&mut close, tag);
+    let close_start = find_subslice(slice_from(xml, text_start), close.as_slice());
+    if close_start == usize_max() {
+        return out;
+    }
+    let raw_text = slice_safe(xml, text_start, text_start.saturating_add(close_start));
+    decode_xml_text(raw_text, &mut out, max_text);
+    out
+}
+
+/// Extract ALL text fragments between `<tag>` and `</tag>` for every occurrence
+/// of `tag` in `xml` (e.g. every `<w:t>` run in a DOCX). Appends each fragment
+/// (entity-decoded, bounded) to `out`.
+#[partial]
+pub fn xml_extract_all_text(xml: &[u8], tag: &[u8], out: &mut Vec<u8>, max_total: usize) {
+    let mut open: Vec<u8> = Vec::new();
+    open.push(b'<');
+    push_bytes(&mut open, tag);
+    let mut close: Vec<u8> = Vec::new();
+    close.push(b'<');
+    close.push(b'/');
+    push_bytes(&mut close, tag);
+
+    let mut search_from: usize = 0;
+    while out.len() < max_total && search_from < xml.len() {
+        let os = find_subslice(slice_from(xml, search_from), open.as_slice());
+        if os == usize_max() {
+            break;
+        }
+        let abs_open = search_from.saturating_add(os);
+        let after = abs_open.saturating_add(open.len());
+        // Verify delimiter.
+        if after >= xml.len() {
+            break;
+        }
+        let delim = xml[after];
+        if delim != b' ' && delim != b'>' && delim != b'/' && delim != b'\t' && delim != b'\r' && delim != b'\n' {
+            search_from = abs_open.saturating_add(1);
+            continue;
+        }
+        let gt = find_byte(slice_from(xml, after), b'>');
+        if gt == usize_max() {
+            break;
+        }
+        let text_start = after.saturating_add(gt).saturating_add(1);
+        let cs = find_subslice(slice_from(xml, text_start), close.as_slice());
+        if cs == usize_max() {
+            break;
+        }
+        let raw_text = slice_safe(xml, text_start, text_start.saturating_add(cs));
+        decode_xml_text(raw_text, out, max_total.saturating_sub(out.len()));
+        search_from = text_start.saturating_add(cs).saturating_add(tag.len()).saturating_add(2);
+    }
+}
+
+/// Extract the value of an attribute named `attr` from the FIRST tag whose name
+/// is `tag` in `xml`. Returns the attribute value bytes (entity-decoded), or
+/// empty if not found. E.g. xml_extract_attr(xml, b"a", b"href").
+#[partial]
+pub fn xml_extract_attr(xml: &[u8], tag: &[u8], attr: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    // Build "<tag".
+    let mut open: Vec<u8> = Vec::new();
+    open.push(b'<');
+    push_bytes(&mut open, tag);
+    let open_start = find_subslice(xml, open.as_slice());
+    if open_start == usize_max() {
+        return out;
+    }
+    let after = open_start.saturating_add(open.len());
+    if after >= xml.len() {
+        return out;
+    }
+    // Find the '>' ending this tag.
+    let gt = find_byte(slice_from(xml, after), b'>');
+    if gt == usize_max() {
+        return out;
+    }
+    let tag_body = slice_safe(xml, after, after.saturating_add(gt));
+    // Find `attr=` or `attr ="` within the tag body.
+    let mut i: usize = 0;
+    while i < tag_body.len() {
+        // Check if attr name matches at i.
+        if i.saturating_add(attr.len()) <= tag_body.len() {
+            let mut name_ok = true;
+            let mut k: usize = 0;
+            while k < attr.len() {
+                if to_lower(tag_body[i.saturating_add(k)]) != to_lower(attr[k]) {
+                    name_ok = false;
+                    break;
+                }
+                k = k.saturating_add(1);
+            }
+            // Ensure the char before is a delimiter (start, space, tab).
+            let before_ok = i == 0 || tag_body[i.saturating_sub(1)] == b' ' || tag_body[i.saturating_sub(1)] == b'\t';
+            if name_ok && before_ok {
+                let after_name = i.saturating_add(attr.len());
+                // Skip whitespace and '='.
+                let mut j = after_name;
+                while j < tag_body.len() && (tag_body[j] == b' ' || tag_body[j] == b'\t') {
+                    j = j.saturating_add(1);
+                }
+                if j < tag_body.len() && tag_body[j] == b'=' {
+                    j = j.saturating_add(1);
+                    while j < tag_body.len() && (tag_body[j] == b' ' || tag_body[j] == b'\t') {
+                        j = j.saturating_add(1);
+                    }
+                    if j < tag_body.len() && (tag_body[j] == b'"' || tag_body[j] == b'\'') {
+                        let quote = tag_body[j];
+                        j = j.saturating_add(1);
+                        let val_start = j;
+                        while j < tag_body.len() && tag_body[j] != quote {
+                            j = j.saturating_add(1);
+                        }
+                        let raw_val = slice_safe(tag_body, val_start, j);
+                        decode_xml_text(raw_val, &mut out, 4096);
+                        return out;
+                    }
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+/// Extract the text of a `<style>` or `<script>` element (used to know what to
+/// strip). Returns the inner text bytes.
+#[partial]
+pub fn xml_inner_text(xml: &[u8], tag: &[u8], max_text: usize) -> Vec<u8> {
+    xml_extract_text(xml, tag, max_text)
+}
+
+/// Validate an XML document against the core security guards (DOCTYPE/XXE,
+/// nesting depth, entity expansion). Returns true if SAFE to parse.
+#[partial]
+pub fn xml_is_safe(xml: &[u8]) -> bool {
+    // 1. Reject dangerous DOCTYPE/ENTITY.
+    if xml_has_dangerous_doctype(xml) {
+        return false;
+    }
+    // 2. Check nesting depth.
+    let max_depth = xml_max_nesting_depth(xml);
+    if !xml_nesting_depth_guard(max_depth, MAX_DEPTH) {
+        return false;
+    }
+    // 3. Entity expansion budget (checked during extraction via MAX_EXPANDED).
+    if !xml_entity_expansion_guard(xml.len() as u64, MAX_EXPANDED as u64) {
+        return false;
+    }
+    true
+}

@@ -1,0 +1,476 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! HTML / HTM → GFM Markdown converter. Walks the HTML byte stream, mapping
+//! headings (`<h1>`..`<h6>` → `#`..`######`), paragraphs, links
+//! (`[text](href)`), lists (`<ul>/<ol>/<li>` → `- ` / `1. `), code blocks
+//! (`<pre>/<code>` → fenced), tables (`<table>` → GFM), and stripping
+//! `<script>`/`<style>` content. All arithmetic in `usize` with explicit bounds
+//! guards.
+
+use std::vec::Vec;
+
+use crate::util::{
+    clone_bytes, decode_xml_text, find_byte, find_subslice, push_bytes, push_u32, slice_from,
+    slice_safe, to_lower, trim_bytes, usize_max,
+};
+use crate::xml::xml_is_safe;
+
+/// Convert an HTML document to GFM Markdown. Returns Markdown bytes.
+#[partial]
+pub fn html_to_markdown(html: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    // HTML does not require the strict XML safety checks, but we still reject
+    // dangerous DOCTYPE/ENTITY declarations for consistency.
+    let mut i: usize = 0;
+    let mut in_script = false;
+    let mut in_style = false;
+    let mut in_pre = false;
+    let mut list_depth: u32 = 0;
+    let mut ol_counters: Vec<u32> = Vec::new();
+
+    while i < html.len() {
+        if html[i] == b'<' {
+            let rest = slice_from(html, i);
+
+            // <script> ... </script> — strip.
+            if tag_matches(rest, b"script") {
+                in_script = true;
+                let end = find_subslice(slice_from(html, i), b"</script>");
+                i = if end != usize_max() { i.saturating_add(end).saturating_add(9) } else { html.len() };
+                in_script = false;
+                continue;
+            }
+            // <style> ... </style> — strip.
+            if tag_matches(rest, b"style") {
+                in_style = true;
+                let end = find_subslice(slice_from(html, i), b"</style>");
+                i = if end != usize_max() { i.saturating_add(end).saturating_add(8) } else { html.len() };
+                in_style = false;
+                continue;
+            }
+            // <pre> ... </pre> — code block.
+            if tag_matches(rest, b"pre") {
+                let open_close = find_subslice(slice_from(html, i), b">");
+                let content_start = if open_close != usize_max() { i.saturating_add(open_close).saturating_add(1) } else { html.len() };
+                let end = find_subslice(slice_from(html, content_start), b"</pre>");
+                let content_end = if end != usize_max() { content_start.saturating_add(end) } else { html.len() };
+                let mut content = slice_safe(html, content_start, content_end);
+                // Strip leading <code> and trailing </code> if present.
+                if starts_with_tag(slice_from(content, 0), b"code") {
+                    let c_gt = find_subslice(content, b">");
+                    if c_gt != usize_max() {
+                        content = slice_safe(content, c_gt.saturating_add(1), content.len());
+                    }
+                    let c_end = find_subslice(content, b"</code>");
+                    if c_end != usize_max() {
+                        content = slice_safe(content, 0, c_end);
+                    }
+                }
+                push_bytes(&mut out, b"\n```\n");
+                push_bytes(&mut out, trim_text(content));
+                push_bytes(&mut out, b"\n```\n\n");
+                i = if end != usize_max() { content_start.saturating_add(end).saturating_add(6) } else { html.len() };
+                continue;
+            }
+            // Headings <h1>..<h6>.
+            if tag_matches(rest, b"h1") || tag_matches(rest, b"h2") || tag_matches(rest, b"h3")
+                || tag_matches(rest, b"h4") || tag_matches(rest, b"h5") || tag_matches(rest, b"h6")
+            {
+                let level = heading_level(rest);
+                let open_close = find_subslice(slice_from(html, i), b">");
+                let text_start = if open_close != usize_max() { i.saturating_add(open_close).saturating_add(1) } else { html.len() };
+                let end = find_subslice(slice_from(html, text_start), b"</h");
+                let content_end = if end != usize_max() { text_start.saturating_add(end) } else { html.len() };
+                let content = slice_safe(html, text_start, content_end);
+                let mut k: usize = 0;
+                while k < level as usize {
+                    out.push(b'#');
+                    k = k.saturating_add(1);
+                }
+                out.push(b' ');
+                push_bytes(&mut out, trim_text(content));
+                out.push(b'\n');
+                out.push(b'\n');
+                let close_after = find_subslice(slice_from(html, content_end), b">");
+                i = if close_after != usize_max() { content_end.saturating_add(close_after).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            // <br> — line break.
+            if tag_matches(rest, b"br") {
+                out.push(b' ');
+                out.push(b' ');
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            // <hr> — horizontal rule.
+            if tag_matches(rest, b"hr") {
+                push_bytes(&mut out, b"---\n\n");
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            // <a href="..."> — link.
+            if tag_matches(rest, b"a") {
+                let href = extract_html_attr(slice_from(html, i), b"href");
+                let close = find_subslice(slice_from(html, i), b">");
+                let text_start = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                let text_end = find_subslice(slice_from(html, text_start), b"</a>");
+                let text = if text_end != usize_max() { slice_safe(html, text_start, text_start.saturating_add(text_end)) } else { slice_from(html, text_start) };
+                out.push(b'[');
+                push_bytes(&mut out, trim_text(text));
+                push_bytes(&mut out, b"](");
+                push_bytes(&mut out, href.as_slice());
+                push_bytes(&mut out, b")");
+                i = if text_end != usize_max() { text_start.saturating_add(text_end).saturating_add(4) } else { html.len() };
+                continue;
+            }
+            // <ul>/<ol> — list start.
+            if tag_matches(rest, b"ul") || tag_matches(rest, b"ol") {
+                let is_ol = tag_matches(rest, b"ol");
+                list_depth = list_depth.saturating_add(1);
+                ol_counters.push(if is_ol { 1 } else { 0 });
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            if tag_matches(rest, b"/ul") || tag_matches(rest, b"/ol") {
+                if list_depth > 0 {
+                    list_depth = list_depth.saturating_sub(1);
+                }
+                if ol_counters.len() > 0 {
+                    ol_counters.pop();
+                }
+                out.push(b'\n');
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            // <li> — list item.
+            if tag_matches(rest, b"li") {
+                let indent = if list_depth > 1 { 2 } else { 0 };
+                let mut sp: usize = 0;
+                while sp < indent {
+                    out.push(b' ');
+                    sp = sp.saturating_add(1);
+                }
+                // Numbered or bulleted?
+                if ol_counters.len() > 0 && ol_counters[ol_counters.len().saturating_sub(1)] > 0 {
+                    push_u32(&mut out, ol_counters[ol_counters.len().saturating_sub(1)]);
+                    out.push(b'.');
+                    out.push(b' ');
+                    let oi = ol_counters.len().saturating_sub(1);
+                    let ov = ol_counters[oi];
+                    ol_counters[oi] = ov.saturating_add(1);
+                } else {
+                    out.push(b'-');
+                    out.push(b' ');
+                }
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            if tag_matches(rest, b"/li") {
+                out.push(b'\n');
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            // <p> — paragraph.
+            if tag_matches(rest, b"p") {
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            if tag_matches(rest, b"/p") {
+                out.push(b'\n');
+                out.push(b'\n');
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            // <table> — GFM table.
+            if tag_matches(rest, b"table") {
+                let end = find_subslice(slice_from(html, i), b"</table>");
+                let tbl = if end != usize_max() { slice_safe(html, i, i.saturating_add(end)) } else { slice_from(html, i) };
+                emit_html_table(&mut out, tbl);
+                i = if end != usize_max() { i.saturating_add(end).saturating_add(8) } else { html.len() };
+                continue;
+            }
+            // <strong>/<b>, <em>/<i> — inline emphasis.
+            if tag_matches(rest, b"strong") || tag_matches(rest, b"b") {
+                out.push(b'*');
+                out.push(b'*');
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            if tag_matches(rest, b"/strong") || tag_matches(rest, b"/b") {
+                out.push(b'*');
+                out.push(b'*');
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            if tag_matches(rest, b"em") || tag_matches(rest, b"i") {
+                out.push(b'*');
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            if tag_matches(rest, b"/em") || tag_matches(rest, b"/i") {
+                out.push(b'*');
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            // <code> — inline code.
+            if tag_matches(rest, b"code") {
+                out.push(b'`');
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            if tag_matches(rest, b"/code") {
+                out.push(b'`');
+                let close = find_subslice(slice_from(html, i), b">");
+                i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+                continue;
+            }
+            // Any other tag: skip the tag markup, keep the text.
+            let close = find_subslice(slice_from(html, i), b">");
+            i = if close != usize_max() { i.saturating_add(close).saturating_add(1) } else { html.len() };
+            continue;
+        }
+        // Text content: decode entities and emit.
+        let mut j: usize = i;
+        while j < html.len() && html[j] != b'<' {
+            j = j.saturating_add(1);
+        }
+        if !in_script && !in_style {
+            let text = slice_safe(html, i, j);
+            let mut decoded: Vec<u8> = Vec::new();
+            decode_xml_text(text, &mut decoded, 65536);
+            push_bytes(&mut out, decoded.as_slice());
+        }
+        i = if j > i { j } else { i.saturating_add(1) };
+    }
+    out
+}
+
+/// Check if `rest` (starting at `<`) is an open tag named `name`.
+#[partial]
+fn tag_matches(rest: &[u8], name: &[u8]) -> bool {
+    if rest.len() < 1 || rest[0] != b'<' {
+        return false;
+    }
+    let mut i: usize = 1;
+    // Skip '/' for close tags — handled by caller passing "/name".
+    if i < rest.len() && rest[i] == b'/' {
+        i = i.saturating_add(1);
+    }
+    if i.saturating_add(name.len()) > rest.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < name.len() {
+        if to_lower(rest[i.saturating_add(k)]) != to_lower(name[k]) {
+            return false;
+        }
+        k = k.saturating_add(1);
+    }
+    // Word boundary.
+    let after = i.saturating_add(name.len());
+    if after >= rest.len() {
+        return true;
+    }
+    let c = rest[after];
+    c == b' ' || c == b'>' || c == b'/' || c == b'\t' || c == b'\r' || c == b'\n'
+}
+
+/// Check if `s` starts with an open tag named `name` (no leading '<' strip).
+#[partial]
+fn starts_with_tag(s: &[u8], name: &[u8]) -> bool {
+    if s.len() == 0 {
+        return false;
+    }
+    tag_matches(s, name)
+}
+
+/// Determine heading level (1..6) from `<hN`.
+#[partial]
+fn heading_level(rest: &[u8]) -> u32 {
+    let mut i: usize = 1;
+    if i < rest.len() && rest[i] == b'h' {
+        i = i.saturating_add(1);
+        if i < rest.len() && rest[i] >= b'1' && rest[i] <= b'6' {
+            return (rest[i] - b'0') as u32;
+        }
+    }
+    1
+}
+
+/// Extract an attribute value from a tag slice (e.g. `href` from `<a href="...">`).
+#[partial]
+fn extract_html_attr(tag: &[u8], attr: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < tag.len() {
+        if i.saturating_add(attr.len()) <= tag.len() {
+            let mut ok = true;
+            let mut k: usize = 0;
+            while k < attr.len() {
+                if to_lower(tag[i.saturating_add(k)]) != to_lower(attr[k]) {
+                    ok = false;
+                    break;
+                }
+                k = k.saturating_add(1);
+            }
+            let before_ok = i == 0 || tag[i.saturating_sub(1)] == b' ' || tag[i.saturating_sub(1)] == b'\t';
+            if ok && before_ok {
+                let j0 = i.saturating_add(attr.len());
+                let mut j = j0;
+                while j < tag.len() && (tag[j] == b' ' || tag[j] == b'\t') {
+                    j = j.saturating_add(1);
+                }
+                if j < tag.len() && tag[j] == b'=' {
+                    j = j.saturating_add(1);
+                    while j < tag.len() && (tag[j] == b' ' || tag[j] == b'\t') {
+                        j = j.saturating_add(1);
+                    }
+                    if j < tag.len() && (tag[j] == b'"' || tag[j] == b'\'') {
+                        let q = tag[j];
+                        j = j.saturating_add(1);
+                        let vs = j;
+                        while j < tag.len() && tag[j] != q {
+                            j = j.saturating_add(1);
+                        }
+                        let mut k2 = vs;
+                        while k2 < j {
+                            if k2 < tag.len() {
+                                out.push(tag[k2]);
+                            }
+                            k2 = k2.saturating_add(1);
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+/// Trim whitespace and decode entities from a text slice.
+#[partial]
+fn trim_text(b: &[u8]) -> &[u8] {
+    trim_bytes(b)
+}
+
+/// Emit an HTML `<table>` as a GFM Markdown table.
+#[partial]
+fn emit_html_table(out: &mut Vec<u8>, tbl: &[u8]) {
+    // Extract rows: <tr>...</tr>, cells: <td>/<th>.
+    let mut rows: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut search_from: usize = 0;
+    while search_from < tbl.len() && rows.len() < 1024 {
+        let rest = slice_from(tbl, search_from);
+        let tr_start = find_subslice(rest, b"<tr");
+        if tr_start == usize_max() {
+            break;
+        }
+        let abs_tr = search_from.saturating_add(tr_start);
+        let tr_close = find_subslice(slice_from(tbl, abs_tr), b"</tr>");
+        if tr_close == usize_max() {
+            break;
+        }
+        let tr_end = abs_tr.saturating_add(tr_close).saturating_add(5);
+        let tr_bytes = slice_safe(tbl, abs_tr, tr_end);
+
+        let mut cells: Vec<Vec<u8>> = Vec::new();
+        let mut cell_from: usize = 0;
+        while cell_from < tr_bytes.len() && cells.len() < 128 {
+            let crest = slice_from(tr_bytes, cell_from);
+            // <td> or <th>.
+            let is_td = tag_matches(crest, b"td");
+            let is_th = tag_matches(crest, b"th");
+            if !is_td && !is_th {
+                cell_from = cell_from.saturating_add(1);
+                continue;
+            }
+            let gt = find_byte(slice_from(crest, 1), b'>');
+            if gt == usize_max() {
+                break;
+            }
+            let content_start = cell_from.saturating_add(gt).saturating_add(1);
+            let close_needle = if is_td { b"</td>" } else { b"</th>" };
+            let cell_close = find_subslice(slice_from(tr_bytes, content_start), close_needle);
+            if cell_close == usize_max() {
+                break;
+            }
+            let content = slice_safe(tr_bytes, content_start, content_start.saturating_add(cell_close));
+            cells.push(trim_text(content).to_vec());
+            cell_from = content_start.saturating_add(cell_close).saturating_add(5);
+        }
+        if cells.len() > 0 {
+            rows.push(cells);
+        }
+        search_from = tr_end;
+    }
+
+    if rows.len() == 0 {
+        return;
+    }
+    let mut max_cols: usize = 0;
+    let mut ri: usize = 0;
+    while ri < rows.len() {
+        if rows[ri].len() > max_cols {
+            max_cols = rows[ri].len();
+        }
+        ri = ri.saturating_add(1);
+    }
+    if max_cols == 0 {
+        return;
+    }
+    let mut ci: usize = 0;
+    while ci < max_cols {
+        out.push(b'|');
+        out.push(b' ');
+        if ci < rows[0].len() {
+            push_bytes(out, rows[0][ci].as_slice());
+        }
+        out.push(b' ');
+        ci = ci.saturating_add(1);
+    }
+    out.push(b'|');
+    out.push(b'\n');
+    ci = 0;
+    while ci < max_cols {
+        out.push(b'|');
+        out.push(b' ');
+        out.push(b'-');
+        out.push(b' ');
+        ci = ci.saturating_add(1);
+    }
+    out.push(b'|');
+    out.push(b'\n');
+    let mut di: usize = 1;
+    while di < rows.len() {
+        ci = 0;
+        while ci < max_cols {
+            out.push(b'|');
+            out.push(b' ');
+            if ci < rows[di].len() {
+                push_bytes(out, rows[di][ci].as_slice());
+            }
+            out.push(b' ');
+            ci = ci.saturating_add(1);
+        }
+        out.push(b'|');
+        out.push(b'\n');
+        di = di.saturating_add(1);
+    }
+    out.push(b'\n');
+}

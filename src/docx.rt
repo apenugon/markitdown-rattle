@@ -1,0 +1,294 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! DOCX → GFM Markdown converter. Reads `word/document.xml` from a ZIP archive,
+//! walks paragraphs (`<w:p>`), maps heading styles (`Heading1..6` → `#..######`),
+//! bold/italic runs (`<w:b/>`, `<w:i/>`), bullet lists (`<w:numPr>`), and GFM
+//! tables (`<w:tbl>` → `| col | ... |`). All arithmetic in `usize` with explicit
+//! bounds guards.
+
+use std::vec::Vec;
+
+use crate::util::{
+    clone_bytes, find_subslice, push_bytes, push_u32, slice_from, slice_safe, trim_bytes, usize_max,
+};
+use crate::xml::{xml_extract_all_text, xml_extract_attr, xml_is_safe};
+
+/// Convert a DOCX `word/document.xml` payload to GFM Markdown.
+/// `xml` is the raw bytes of document.xml. Returns Markdown bytes.
+#[partial]
+pub fn docx_to_markdown(xml: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if !xml_is_safe(xml) {
+        push_bytes(&mut out, b"*[rejected: unsafe XML (XXE / nesting / entity expansion)]*\n");
+        return out;
+    }
+
+    // Walk top-level <w:p> and <w:tbl> elements in document order.
+    // We scan for "<w:p " / "<w:p>" / "<w:p/" and "<w:tbl".
+    let mut i: usize = 0;
+    while i < xml.len() {
+        if xml[i] == b'<' {
+            let rest = slice_from(xml, i);
+            // <w:tbl ...> — table.
+            if starts_with_word(rest, b"<w:tbl") {
+                let (tbl_bytes, next) = extract_balanced(xml, i, b"<w:tbl", b"</w:tbl>");
+                emit_docx_table(&mut out, tbl_bytes.as_slice());
+                i = if next > i { next } else { i.saturating_add(1) };
+                continue;
+            }
+            // <w:p ...> or <w:p> — paragraph.
+            if starts_with_word(rest, b"<w:p") {
+                let (p_bytes, next) = extract_balanced(xml, i, b"<w:p", b"</w:p>");
+                emit_docx_paragraph(&mut out, p_bytes.as_slice());
+                i = if next > i { next } else { i.saturating_add(1) };
+                continue;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+/// Check if `s` starts with `prefix` followed by a word boundary (space, '>',
+/// '/', or end). Prevents `<w:p>` from matching `<w:pPr>` etc.
+#[partial]
+fn starts_with_word(s: &[u8], prefix: &[u8]) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len() {
+        if s[i] != prefix[i] {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    if s.len() == prefix.len() {
+        return true;
+    }
+    let c = s[prefix.len()];
+    c == b' ' || c == b'>' || c == b'/' || c == b'\t' || c == b'\r' || c == b'\n'
+}
+
+/// Extract a balanced element `<name ...>...</name>` starting at offset `start`.
+/// Returns (element_bytes, next_offset_after_close). Handles nesting of the same
+/// tag name (e.g. nested `<w:p>` inside `<w:p>` is rare but safe).
+#[partial]
+fn extract_balanced(xml: &[u8], start: usize, open_tag: &[u8], close_tag: &[u8]) -> (Vec<u8>, usize) {
+    let mut depth: usize = 0;
+    let mut i: usize = start;
+    let elem_start = start;
+    while i < xml.len() {
+        if xml[i] == b'<' {
+            let rest = slice_from(xml, i);
+            if starts_with_word(rest, open_tag) {
+                // Verify it's an open tag (not close).
+                let after = i.saturating_add(open_tag.len());
+                if after < xml.len() && xml[after] != b'/' {
+                    depth = depth.saturating_add(1);
+                }
+            }
+            if rest.len() >= close_tag.len() && crate::util::starts_with(rest, close_tag) {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let end = i.saturating_add(close_tag.len());
+                    return (slice_safe(xml, elem_start, end).to_vec(), end);
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    (slice_safe(xml, elem_start, xml.len()).to_vec(), xml.len())
+}
+
+/// Emit a DOCX paragraph as Markdown (heading, bullet, or plain text with
+/// bold/italic runs).
+#[partial]
+fn emit_docx_paragraph(out: &mut Vec<u8>, p: &[u8]) {
+    // Detect heading style: <w:pStyle w:val="Heading1"/> etc.
+    let style = xml_extract_attr(p, b"w:pStyle", b"w:val");
+    let heading_level = parse_heading_level(style.as_slice());
+
+    // Detect bullet list: <w:numPr> present.
+    let is_bullet = find_subslice(p, b"<w:numPr") != usize_max();
+
+    // Extract bold/italic run formatting: check for <w:b/> and <w:i/> in rPr.
+    let has_bold = find_subslice(p, b"<w:b/>") != usize_max() || find_subslice(p, b"<w:b ") != usize_max();
+    let has_italic = find_subslice(p, b"<w:i/>") != usize_max() || find_subslice(p, b"<w:i ") != usize_max();
+
+    // Extract all <w:t> text runs.
+    let mut text: Vec<u8> = Vec::new();
+    xml_extract_all_text(p, b"w:t", &mut text, 65536);
+
+    // Skip empty paragraphs.
+    if trim_bytes(text.as_slice()).len() == 0 {
+        return;
+    }
+
+    if heading_level > 0 {
+        let mut k: usize = 0;
+        while k < heading_level as usize && k < 6 {
+            out.push(b'#');
+            k = k.saturating_add(1);
+        }
+        out.push(b' ');
+        push_bytes(out, trim_bytes(text.as_slice()));
+        out.push(b'\n');
+    } else if is_bullet {
+        out.push(b'-');
+        out.push(b' ');
+        push_bytes(out, trim_bytes(text.as_slice()));
+        out.push(b'\n');
+    } else {
+        // Apply bold/italic markers if runs have formatting.
+        if has_bold && has_italic {
+            out.push(b'*');
+            out.push(b'*');
+            push_bytes(out, trim_bytes(text.as_slice()));
+            out.push(b'*');
+            out.push(b'*');
+        } else if has_bold {
+            out.push(b'*');
+            out.push(b'*');
+            push_bytes(out, trim_bytes(text.as_slice()));
+            out.push(b'*');
+            out.push(b'*');
+        } else if has_italic {
+            out.push(b'*');
+            push_bytes(out, trim_bytes(text.as_slice()));
+            out.push(b'*');
+        } else {
+            push_bytes(out, trim_bytes(text.as_slice()));
+        }
+        out.push(b'\n');
+    }
+    out.push(b'\n');
+}
+
+/// Parse a heading level (1..6) from a `<w:pStyle w:val="HeadingN"/>` value.
+/// Returns 0 if not a heading.
+#[partial]
+fn parse_heading_level(style: &[u8]) -> u32 {
+    // style is the text content of <w:pStyle>, e.g. "Heading1".
+    let t = trim_bytes(style);
+    if t.len() < 8 {
+        return 0;
+    }
+    // Check "heading" prefix (case-insensitive).
+    let prefix = b"heading";
+    if t.len() < prefix.len() {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len() {
+        let a = t[i];
+        let b = prefix[i];
+        let al = if a >= b'A' && a <= b'Z' { a.saturating_add(32) } else { a };
+        if al != b {
+            return 0;
+        }
+        i = i.saturating_add(1);
+    }
+    // Parse the digit after "Heading".
+    let digit_pos = prefix.len();
+    if digit_pos < t.len() && t[digit_pos] >= b'1' && t[digit_pos] <= b'6' {
+        (t[digit_pos] - b'0') as u32
+    } else {
+        0
+    }
+}
+
+/// Emit a DOCX table (`<w:tbl>`) as a GFM Markdown table.
+#[partial]
+fn emit_docx_table(out: &mut Vec<u8>, tbl: &[u8]) {
+    // Extract rows: <w:tr>...</w:tr>, cells: <w:tc>...</w:tc>.
+    let mut rows: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut search_from: usize = 0;
+    while search_from < tbl.len() && rows.len() < 1024 {
+        let (tr_bytes, next) = extract_balanced(slice_from(tbl, search_from), 0, b"<w:tr", b"</w:tr>");
+        if tr_bytes.len() == 0 {
+            break;
+        }
+        // Extract cells from this row.
+        let mut cells: Vec<Vec<u8>> = Vec::new();
+        let mut cell_from: usize = 0;
+        while cell_from < tr_bytes.len() && cells.len() < 128 {
+            let rest = slice_from(tr_bytes.as_slice(), cell_from);
+            if !starts_with_word(rest, b"<w:tc") {
+                cell_from = cell_from.saturating_add(1);
+                continue;
+            }
+            let (tc_bytes, tc_next) = extract_balanced(tr_bytes.as_slice(), cell_from, b"<w:tc", b"</w:tc>");
+            // Extract text from the cell.
+            let mut cell_text: Vec<u8> = Vec::new();
+            xml_extract_all_text(tc_bytes.as_slice(), b"w:t", &mut cell_text, 4096);
+            cells.push(trim_bytes(cell_text.as_slice()).to_vec());
+            cell_from = cell_from.saturating_add(tc_next);
+        }
+        if cells.len() > 0 {
+            rows.push(cells);
+        }
+        search_from = search_from.saturating_add(next);
+    }
+
+    if rows.len() == 0 {
+        return;
+    }
+
+    // Compute column count (max across rows).
+    let mut max_cols: usize = 0;
+    let mut ri: usize = 0;
+    while ri < rows.len() {
+        if rows[ri].len() > max_cols {
+            max_cols = rows[ri].len();
+        }
+        ri = ri.saturating_add(1);
+    }
+    if max_cols == 0 {
+        return;
+    }
+
+    // Emit header row (first row).
+    let mut ci: usize = 0;
+    while ci < max_cols {
+        out.push(b'|');
+        out.push(b' ');
+        if ci < rows[0].len() {
+            push_bytes(out, rows[0][ci].as_slice());
+        }
+        out.push(b' ');
+        ci = ci.saturating_add(1);
+    }
+    out.push(b'|');
+    out.push(b'\n');
+    // Separator row.
+    ci = 0;
+    while ci < max_cols {
+        out.push(b'|');
+        out.push(b' ');
+        out.push(b'-');
+        out.push(b' ');
+        ci = ci.saturating_add(1);
+    }
+    out.push(b'|');
+    out.push(b'\n');
+    // Data rows.
+    let mut di: usize = 1;
+    while di < rows.len() {
+        ci = 0;
+        while ci < max_cols {
+            out.push(b'|');
+            out.push(b' ');
+            if ci < rows[di].len() {
+                push_bytes(out, rows[di][ci].as_slice());
+            }
+            out.push(b' ');
+            ci = ci.saturating_add(1);
+        }
+        out.push(b'|');
+        out.push(b'\n');
+        di = di.saturating_add(1);
+    }
+    out.push(b'\n');
+}

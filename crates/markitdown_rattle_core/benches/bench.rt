@@ -1,0 +1,137 @@
+#![targets("x86_64-linux")]
+
+use markitdown_rattle_core::{
+    zip_bomb_ratio_guard, zip_eocd_bounds_guard, zip_local_hdr_bounds_guard,
+    zip_entry_count_guard, xml_doctype_xxe_reject_guard, xml_nesting_depth_guard,
+    xml_entity_expansion_guard, deflate_window_dist_guard, csv_cell_bounds_guard,
+    pdf_xref_obj_bounds_guard, utf8_lead_byte_len, md_escape_needed,
+};
+use std::time::Instant;
+
+const ITERS: u64 = 200000;
+
+#[unconfined]
+fn print_bench(name: &str, total_ns: u64, iters: u64) {
+    let ns100 = (total_ns.saturating_mul(100)) / iters;
+    let whole = ns100 / 100;
+    let frac = ns100 % 100;
+    if frac < 10 {
+        println!("BENCH {} {}.0{}", name, whole, frac);
+    } else {
+        println!("BENCH {} {}.{}", name, whole, frac);
+    }
+}
+
+#[unconfined]
+pub fn main() {
+    let mut acc: u64 = 0;
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let c = std::hint::black_box(1000 + (i % 5000) as u64);
+        let u = std::hint::black_box(1000 + (i % 100000) as u64);
+        let r = std::hint::black_box(50 + (i % 200) as u64);
+        acc = acc.wrapping_add(zip_bomb_ratio_guard(c, u, r) as u64);
+    }
+    print_bench("zip_bomb_ratio_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let fl = std::hint::black_box(1000 + (i % 10000) as u64);
+        let eo = std::hint::black_box(100 + (i % 500) as u64);
+        let cs = std::hint::black_box(50 + (i % 300) as u64);
+        let co = std::hint::black_box(30 + (i % 200) as u64);
+        acc = acc.wrapping_add(zip_eocd_bounds_guard(fl, eo, cs, co) as u64);
+    }
+    print_bench("zip_eocd_bounds_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let fl = std::hint::black_box(1000 + (i % 10000) as u64);
+        let off = std::hint::black_box(40 + (i % 500) as u64);
+        let nl = std::hint::black_box((i % 64) as u64);
+        let el = std::hint::black_box((i % 32) as u64);
+        let csz = std::hint::black_box(100 + (i % 2000) as u64);
+        acc = acc.wrapping_add(zip_local_hdr_bounds_guard(fl, off, nl, el, csz) as u64);
+    }
+    print_bench("zip_local_hdr_bounds_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let e = std::hint::black_box((i % 2000) as u32);
+        let m = std::hint::black_box(1000 + (i % 5000) as u32);
+        acc = acc.wrapping_add(zip_entry_count_guard(e, m) as u64);
+    }
+    print_bench("zip_entry_count_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let d = std::hint::black_box(i % 2 == 0);
+        let e = std::hint::black_box((i % 3) == 0);
+        let x = std::hint::black_box((i % 5) == 0);
+        acc = acc.wrapping_add(xml_doctype_xxe_reject_guard(d, e, x) as u64);
+    }
+    print_bench("xml_doctype_xxe_reject_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let depth = std::hint::black_box((i % 600) as u32);
+        let max = std::hint::black_box(64 + (i % 512) as u32);
+        acc = acc.wrapping_add(xml_nesting_depth_guard(depth, max) as u64);
+    }
+    print_bench("xml_nesting_depth_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let eb = std::hint::black_box((i % 100000) as u64);
+        let mb = std::hint::black_box(1000 + (i % 64000000) as u64);
+        acc = acc.wrapping_add(xml_entity_expansion_guard(eb, mb) as u64);
+    }
+    print_bench("xml_entity_expansion_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let dist = std::hint::black_box(1 + (i % 32768) as u32);
+        let ol = std::hint::black_box((i % 40000) as u32);
+        let mw = std::hint::black_box(32768);
+        acc = acc.wrapping_add(deflate_window_dist_guard(dist, ol, mw) as u64);
+    }
+    print_bench("deflate_window_dist_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let rc = std::hint::black_box((i % 2000) as u32);
+        let cc = std::hint::black_box((i % 200) as u32);
+        let mr = std::hint::black_box(1000 + (i % 5000) as u32);
+        let mc = std::hint::black_box(50 + (i % 300) as u32);
+        acc = acc.wrapping_add(csv_cell_bounds_guard(rc, cc, mr, mc) as u64);
+    }
+    print_bench("csv_cell_bounds_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let fl = std::hint::black_box(1000 + (i % 10000) as u64);
+        let off = std::hint::black_box(4 + (i % 500) as u64);
+        let sl = std::hint::black_box(100 + (i % 5000) as u64);
+        acc = acc.wrapping_add(pdf_xref_obj_bounds_guard(fl, off, sl) as u64);
+    }
+    print_bench("pdf_xref_obj_bounds_guard", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let b = std::hint::black_box((i % 256) as u8);
+        acc = acc.wrapping_add(utf8_lead_byte_len(b) as u64);
+    }
+    print_bench("utf8_lead_byte_len", t.elapsed().as_nanos() as u64, ITERS);
+
+    let t = Instant::now();
+    for i in 0..ITERS {
+        let b = std::hint::black_box((i % 256) as u8);
+        acc = acc.wrapping_add(md_escape_needed(b) as u64);
+    }
+    print_bench("md_escape_needed", t.elapsed().as_nanos() as u64, ITERS);
+
+    if acc == 0xffff_ffff_ffff_ffff {
+        println!("never {}", acc);
+    }
+}

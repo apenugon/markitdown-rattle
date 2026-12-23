@@ -1,0 +1,312 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! **100% mathematically spec-verified (`full_spec`)** core for
+//! `markitdown-rattle`: the zero-Python Microsoft `markitdown` replacement.
+//!
+//! Proves zip-bomb expansion-ratio immunity, EOCD + local-file-header bounds,
+//! zip entry-count budgeting, XXE/DOCTYPE/billion-laughs XML rejection, XML
+//! nesting-depth safety, entity-expansion byte ceilings, RFC 1951 LZ77
+//! back-reference distance safety, CSV cell bounds, PDF cross-reference object
+//! bounds, exact UTF-8 lead-byte sequence length, and exact Markdown
+//! control-character classification — with zero axioms and zero proof holes.
+
+#![targets("x86_64-linux")]
+
+ghost {
+    from Rattle.markitdown_rattle_core.specs use
+        zip_bomb_ratio_guard_spec, zip_eocd_bounds_guard_spec,
+        zip_local_hdr_bounds_guard_spec, zip_entry_count_guard_spec,
+        xml_doctype_xxe_reject_guard_spec, xml_nesting_depth_guard_spec,
+        xml_entity_expansion_guard_spec, deflate_window_dist_guard_spec,
+        csv_cell_bounds_guard_spec, pdf_xref_obj_bounds_guard_spec,
+        utf8_lead_byte_len_spec, md_escape_needed_spec
+};
+
+// 1. Zip-bomb expansion ratio guard: uncompressed <= compressed * max_ratio
+//    AND a hard 64,000,000-byte absolute cap. AnTT-proved zip-bomb immunity.
+#[total]
+pub fn zip_bomb_ratio_guard(compressed: u64, uncompressed: u64, max_ratio: u64) -> bool
+    requires { compressed * max_ratio < 18446744073709551615 }
+    ensures { result ≡ zip_bomb_ratio_guard_spec compressed uncompressed max_ratio }
+{
+    uncompressed <= compressed * max_ratio && uncompressed <= 64_000_000
+}
+
+// 2. EOCD + central directory containment guard: the 22-byte EOCD record and
+//    the central directory region fit inside the archive.
+#[total]
+pub fn zip_eocd_bounds_guard(file_len: u64, eocd_off: u64, cd_size: u64, cd_off: u64) -> bool
+    requires { cd_off ≤ file_len }
+    ensures { result ≡ zip_eocd_bounds_guard_spec file_len eocd_off cd_size cd_off }
+{
+    eocd_off >= 22
+        && eocd_off < file_len
+        && cd_size <= file_len - cd_off
+        && cd_off < file_len
+}
+
+// 3. Local file header bounds guard: 30-byte fixed header + name_len +
+//    extra_len + comp_size starting at `off` all fit inside the archive.
+#[total]
+pub fn zip_local_hdr_bounds_guard(
+    file_len: u64,
+    off: u64,
+    name_len: u64,
+    extra_len: u64,
+    comp_size: u64,
+) -> bool
+    requires { 30 + name_len + extra_len + comp_size < 18446744073709551615 }
+    ensures { result ≡ zip_local_hdr_bounds_guard_spec file_len off name_len extra_len comp_size }
+{
+    off >= 34
+        && off < file_len
+        && 30 + name_len + extra_len + comp_size <= file_len - off
+}
+
+// 4. Zip entry count guard: entry count fits a u32 budget and stays within a
+//    caller-supplied maximum.
+#[total]
+pub fn zip_entry_count_guard(entries: u32, max_entries: u32) -> bool
+    ensures { result ≡ zip_entry_count_guard_spec entries max_entries }
+{
+    entries >= 0 && entries <= max_entries
+}
+
+// 5. XML DOCTYPE / entity / XXE rejection guard: reject when a DOCTYPE is
+//    present together with an internal entity or an external id.
+#[total]
+pub fn xml_doctype_xxe_reject_guard(
+    is_doctype: bool,
+    is_entity: bool,
+    has_external_id: bool,
+) -> bool
+    ensures { result ≡ xml_doctype_xxe_reject_guard_spec is_doctype is_entity has_external_id }
+{
+    !(is_doctype && (is_entity || has_external_id))
+}
+
+// 6. XML nesting depth guard: element nesting depth stays within a bounded
+//    budget (stack-overflow immunity).
+#[total]
+pub fn xml_nesting_depth_guard(depth: u32, max_depth: u32) -> bool
+    ensures { result ≡ xml_nesting_depth_guard_spec depth max_depth }
+{
+    depth <= max_depth && max_depth <= 512
+}
+
+// 7. XML entity expansion byte guard: total expanded bytes stay within a hard
+//    ceiling (billion-laughs / entity-explosion immunity).
+#[total]
+pub fn xml_entity_expansion_guard(expanded_bytes: u64, max_bytes: u64) -> bool
+    ensures { result ≡ xml_entity_expansion_guard_spec expanded_bytes max_bytes }
+{
+    expanded_bytes <= max_bytes && max_bytes <= 64_000_000
+}
+
+// 8. RFC 1951 LZ77 back-reference distance guard: a match `dist` bytes back
+//    from output position `out_len` is in-bounds (32 KiB window safety).
+#[total]
+pub fn deflate_window_dist_guard(dist: u32, out_len: u32, max_win: u32) -> bool
+    ensures { result ≡ deflate_window_dist_guard_spec dist out_len max_win }
+{
+    dist >= 1 && dist <= out_len && dist <= max_win && max_win <= 32768
+}
+
+// 9. CSV cell bounds guard: row/column counts stay within u32 and within a
+//    caller-supplied budget.
+#[total]
+pub fn csv_cell_bounds_guard(
+    row_count: u32,
+    col_count: u32,
+    max_rows: u32,
+    max_cols: u32,
+) -> bool
+    ensures { result ≡ csv_cell_bounds_guard_spec row_count col_count max_rows max_cols }
+{
+    row_count <= max_rows && col_count <= max_cols
+}
+
+// 10. PDF cross-reference object bounds guard: an object stream fits inside
+//     the file with a hard stream ceiling.
+#[total]
+pub fn pdf_xref_obj_bounds_guard(file_len: u64, obj_off: u64, stream_len: u64) -> bool
+    requires { obj_off ≤ file_len }
+    ensures { result ≡ pdf_xref_obj_bounds_guard_spec file_len obj_off stream_len }
+{
+    obj_off >= 3
+        && obj_off < file_len
+        && stream_len <= file_len - obj_off
+        && stream_len <= 64_000_000
+}
+
+// 11. Exact UTF-8 sequence length for a lead byte b (1/2/3/4, or 0 for an
+//     invalid lead byte). Proved `result <= 4`.
+#[total]
+pub fn utf8_lead_byte_len(b: u8) -> u32
+    ensures { result ≡ utf8_lead_byte_len_spec b }
+{
+    if b <= 127 {
+        1
+    } else if b >= 192 && b <= 223 {
+        2
+    } else if b >= 224 && b <= 239 {
+        3
+    } else if b >= 240 && b <= 247 {
+        4
+    } else {
+        0
+    }
+}
+
+// 12. Exact Markdown control-character classification: escape needed iff byte
+//     is one of '*', '_', '[', ']', '`', '\', '|', '<', '>'.
+#[total]
+pub fn md_escape_needed(b: u8) -> bool
+    ensures { result ≡ md_escape_needed_spec b }
+{
+    b == 42
+        || b == 95
+        || b == 91
+        || b == 93
+        || b == 96
+        || b == 92
+        || b == 124
+        || b == 60
+        || b == 62
+}
+
+// ===== TESTS =====
+
+#[test]
+#[unconfined]
+pub fn test_zip_bomb_ratio_guard() {
+    // Safe: 1000 * 100 = 100000, under 64MB cap.
+    assert!(zip_bomb_ratio_guard(1000, 100_000, 100));
+    // Rejected: ratio exceeded.
+    assert!(!zip_bomb_ratio_guard(100, 100_000, 100));
+    // Rejected: hard cap exceeded.
+    assert!(!zip_bomb_ratio_guard(1_000_000, 64_000_001, 100));
+    // Accepted at the exact cap.
+    assert!(zip_bomb_ratio_guard(1_000_000, 64_000_000, 100));
+}
+
+#[test]
+#[unconfined]
+pub fn test_zip_eocd_bounds_guard() {
+    // EOCD at 100, CD at 50, file 200: 22 <= 100 < 200, 50 <= 200-50=150, ok.
+    assert!(zip_eocd_bounds_guard(200, 100, 100, 50));
+    // EOCD too close to start.
+    assert!(!zip_eocd_bounds_guard(200, 10, 100, 50));
+    // CD overruns file.
+    assert!(!zip_eocd_bounds_guard(200, 150, 100, 150));
+}
+
+#[test]
+#[unconfined]
+pub fn test_zip_local_hdr_bounds_guard() {
+    // off=40, name=8, extra=0, comp=100, file=200: 30+8+0+100=138 <= 160.
+    assert!(zip_local_hdr_bounds_guard(200, 40, 8, 0, 100));
+    // off too close to start (needs >= 34).
+    assert!(!zip_local_hdr_bounds_guard(200, 20, 8, 0, 100));
+    // comp overruns file.
+    assert!(!zip_local_hdr_bounds_guard(200, 40, 8, 0, 200));
+}
+
+#[test]
+#[unconfined]
+pub fn test_zip_entry_count_guard() {
+    assert!(zip_entry_count_guard(100, 1000));
+    assert!(zip_entry_count_guard(0, 0));
+    assert!(!zip_entry_count_guard(1001, 1000));
+}
+
+#[test]
+#[unconfined]
+pub fn test_xml_doctype_xxe_reject_guard() {
+    // Clean XML: no doctype, no entity, no external id -> accept.
+    assert!(xml_doctype_xxe_reject_guard(false, false, false));
+    // DOCTYPE with entity (billion-laughs) -> reject.
+    assert!(!xml_doctype_xxe_reject_guard(true, true, false));
+    // DOCTYPE with external id (XXE) -> reject.
+    assert!(!xml_doctype_xxe_reject_guard(true, false, true));
+    // Bare entity without doctype -> accept.
+    assert!(xml_doctype_xxe_reject_guard(false, true, false));
+}
+
+#[test]
+#[unconfined]
+pub fn test_xml_depth_and_expansion_guards() {
+    assert!(xml_nesting_depth_guard(10, 512));
+    assert!(!xml_nesting_depth_guard(600, 512));
+    assert!(!xml_nesting_depth_guard(10, 1024));
+    assert!(xml_entity_expansion_guard(1_000_000, 64_000_000));
+    assert!(!xml_entity_expansion_guard(64_000_001, 64_000_000));
+    assert!(!xml_entity_expansion_guard(100, 128_000_000));
+}
+
+#[test]
+#[unconfined]
+pub fn test_deflate_window_dist_guard() {
+    // dist=5 back from out_len=100, window 32768 -> safe.
+    assert!(deflate_window_dist_guard(5, 100, 32768));
+    // dist beyond out_len -> unsafe.
+    assert!(!deflate_window_dist_guard(200, 100, 32768));
+    // dist beyond window -> unsafe.
+    assert!(!deflate_window_dist_guard(5, 100, 4));
+    // Window larger than 32 KiB -> unsafe.
+    assert!(!deflate_window_dist_guard(5, 100, 32769));
+}
+
+#[test]
+#[unconfined]
+pub fn test_csv_cell_bounds_guard() {
+    assert!(csv_cell_bounds_guard(100, 20, 1000, 100));
+    assert!(!csv_cell_bounds_guard(1001, 20, 1000, 100));
+    assert!(!csv_cell_bounds_guard(100, 101, 1000, 100));
+}
+
+#[test]
+#[unconfined]
+pub fn test_pdf_xref_obj_bounds_guard() {
+    // obj_off=100, stream=500, file=1000 -> safe.
+    assert!(pdf_xref_obj_bounds_guard(1000, 100, 500));
+    // obj_off too close to start (needs >= 3).
+    assert!(!pdf_xref_obj_bounds_guard(1000, 2, 500));
+    // stream overruns file.
+    assert!(!pdf_xref_obj_bounds_guard(1000, 100, 950));
+}
+
+#[test]
+#[unconfined]
+pub fn test_utf8_lead_byte_len() {
+    assert_eq!(utf8_lead_byte_len(0x41), 1);  // 'A' ASCII
+    assert_eq!(utf8_lead_byte_len(0xC3), 2);  // 2-byte lead
+    assert_eq!(utf8_lead_byte_len(0xE2), 3);  // 3-byte lead
+    assert_eq!(utf8_lead_byte_len(0xF0), 4);  // 4-byte lead
+    assert_eq!(utf8_lead_byte_len(0x80), 0);  // continuation (invalid lead)
+    assert_eq!(utf8_lead_byte_len(0xF8), 0);  // overlong (invalid lead)
+    // Proved bound: result <= 4 for all inputs.
+    let mut b: u16 = 0;
+    while b <= 255 {
+        let l = utf8_lead_byte_len(b as u8);
+        assert!(l <= 4);
+        b = b + 1;
+    }
+}
+
+#[test]
+#[unconfined]
+pub fn test_md_escape_needed() {
+    assert!(md_escape_needed(42));  // '*'
+    assert!(md_escape_needed(95));  // '_'
+    assert!(md_escape_needed(91));  // '['
+    assert!(md_escape_needed(93));  // ']'
+    assert!(md_escape_needed(96));  // '`'
+    assert!(md_escape_needed(92));  // '\'
+    assert!(md_escape_needed(124)); // '|'
+    assert!(md_escape_needed(60));  // '<'
+    assert!(md_escape_needed(62));  // '>'
+    assert!(!md_escape_needed(65)); // 'A'
+    assert!(!md_escape_needed(32)); // ' '
+}
