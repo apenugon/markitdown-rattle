@@ -558,7 +558,7 @@ pub fn handle_mcp_line(line: &[u8]) -> Option<Vec<u8>> {
         push_json_string(&mut res, proto.as_slice());
         push_bytes(
             &mut res,
-            b",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"markitdown-rattle\",\"version\":\"0.2.0\"}}",
+            b",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"markitdown-rattle\",\"version\":\"0.2.1\"}}",
         );
         return Option::Some(make_result_response(id_raw.as_slice(), res.as_slice()));
     }

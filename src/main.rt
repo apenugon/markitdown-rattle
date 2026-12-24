@@ -65,7 +65,7 @@ const KIND_PDF: u32 = 8;
 #[partial]
 #[unconfined]
 fn print_help() {
-    let msg = b"markitdown_rattle 0.2.0 - blazing-fast, formally verified, zero-Python markitdown + MCP replacement (Rattle + AnTT)
+    let msg = b"markitdown_rattle 0.2.1 - blazing-fast, formally verified, zero-Python markitdown + MCP replacement (Rattle + AnTT)
 
 USAGE:
   markitdown_rattle <FILE> [-o OUTPUT.md] [--bench N]
@@ -324,7 +324,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         } else if eq_bytes(arg, b"-V") || eq_bytes(arg, b"--version") {
             let mut out = io::stdout();
-            let _ = out.write_all(b"markitdown_rattle 0.2.0 (Rattle + AnTT verified static ELF, MCP stdio)\n");
+            let _ = out.write_all(b"markitdown_rattle 0.2.1 (Rattle + AnTT verified static ELF, MCP stdio)\n");
             return ExitCode::SUCCESS;
         } else if eq_bytes(arg, b"--mcp") {
             mcp_mode = true;

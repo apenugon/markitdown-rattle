@@ -15,7 +15,7 @@ Convert **DOCX, XLSX, PPTX, HTML, CSV, TSV, JSON, and PDF** into clean GitHub-Fl
 ### Option 1: Prebuilt Static Linux Binary (399 KB, zero dependencies)
 
 ```bash
-curl -fsSL https://github.com/apenugon/markitdown-rattle/releases/download/v0.2.0/markitdown-rattle-x86_64-linux -o markitdown-rattle
+curl -fsSL https://github.com/apenugon/markitdown-rattle/releases/download/v0.2.1/markitdown-rattle-x86_64-linux -o markitdown-rattle
 chmod +x markitdown-rattle
 ./markitdown-rattle examples/quarterly_report.docx
 ```
