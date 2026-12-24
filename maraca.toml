@@ -1,14 +1,14 @@
 [package]
 name = "markitdown_rattle"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2026"
 kind = "bin"
 o3 = true
 proved = true
-description = "Zero-Python, formally verified Microsoft markitdown replacement in one static Rattle binary: pure Rattle ZIP + RFC 1951 DEFLATE, DOCX/XLSX/PPTX/HTML/CSV/JSON/PDF -> crisp GFM Markdown, AnTT-proved zip-bomb & XXE security guards."
+description = "Zero-Python, formally verified Microsoft markitdown + markitdown-mcp replacement in one static Rattle binary: pure Rattle ZIP + RFC 1951 DEFLATE, DOCX/XLSX/PPTX/HTML/CSV/JSON/PDF -> crisp GFM Markdown, native --mcp stdio server, AnTT-proved zip-bomb & XXE security guards."
 license = "Apache-2.0"
 repository = "https://github.com/apenugon/markitdown-rattle"
-keywords = ["markitdown", "markdown", "docx", "pdf", "verified", "fast"]
+keywords = ["markitdown", "mcp", "markdown", "docx", "pdf", "verified"]
 
 [toolchain]
 rattle = "0.1.0"

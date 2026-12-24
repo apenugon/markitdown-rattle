@@ -17,6 +17,7 @@ mod csv_json;
 mod deflate;
 mod docx;
 mod html;
+mod mcp;
 mod pdf;
 mod pptx;
 mod util;
@@ -43,15 +44,15 @@ const MAX_ZIP_ENTRIES: u32 = 1024;
 const MAX_UNCOMPRESSED: u64 = 64_000_000;
 
 // Conversion status codes.
-const STATUS_OK: u32 = 0;
-const STATUS_UNSUPPORTED: u32 = 1;
-const STATUS_ZIP_BOMB: u32 = 2;
-const STATUS_UNSAFE_XML: u32 = 3;
-const STATUS_MISSING_PART: u32 = 4;
-const STATUS_READ_ERROR: u32 = 5;
+pub const STATUS_OK: u32 = 0;
+pub const STATUS_UNSUPPORTED: u32 = 1;
+pub const STATUS_ZIP_BOMB: u32 = 2;
+pub const STATUS_UNSAFE_XML: u32 = 3;
+pub const STATUS_MISSING_PART: u32 = 4;
+pub const STATUS_READ_ERROR: u32 = 5;
 
 // File-kind codes from the extension.
-const KIND_OTHER: u32 = 0;
+pub const KIND_OTHER: u32 = 0;
 const KIND_DOCX: u32 = 1;
 const KIND_XLSX: u32 = 2;
 const KIND_PPTX: u32 = 3;
@@ -64,11 +65,12 @@ const KIND_PDF: u32 = 8;
 #[partial]
 #[unconfined]
 fn print_help() {
-    let msg = b"markitdown_rattle 0.1.0 - blazing-fast, formally verified, zero-Python markitdown replacement (Rattle + AnTT)
+    let msg = b"markitdown_rattle 0.2.0 - blazing-fast, formally verified, zero-Python markitdown + MCP replacement (Rattle + AnTT)
 
 USAGE:
   markitdown_rattle <FILE> [-o OUTPUT.md] [--bench N]
   markitdown_rattle --batch <DIR>
+  markitdown_rattle --mcp
 
 SUPPORTED FORMATS:
   .docx  Word document   -> Markdown (headings, bold/italic, bullets, tables)
@@ -87,6 +89,7 @@ SECURITY (AnTT-proved guards in markitdown_rattle_core):
 OPTIONS:
   -o, --output <FILE>    write Markdown to FILE instead of stdout
       --batch <DIR>      convert every supported document in DIR
+      --mcp              run as a stdio Model Context Protocol (MCP) JSON-RPC 2.0 server
       --bench <N>        time N conversions and report us/conversion
   -h, --help             show this help
   -V, --version          show version
@@ -121,7 +124,7 @@ fn extension_of(name: &[u8]) -> Vec<u8> {
 
 /// Classify a filename into a KIND_* code by extension.
 #[partial]
-fn classify_ext(name: &[u8]) -> u32 {
+pub fn classify_ext(name: &[u8]) -> u32 {
     let ext = extension_of(name);
     if eq_ignore_ascii_case(ext.as_slice(), b"docx") {
         return KIND_DOCX;
@@ -173,7 +176,7 @@ fn is_sheet_name(name: &[u8]) -> bool {
 /// Convert in-memory bytes of a KIND_* file to Markdown.
 /// Returns (markdown_bytes, status). Status != 0 => rejected/error.
 #[partial]
-fn convert_data(data: &[u8], kind: u32) -> (Vec<u8>, u32) {
+pub fn convert_data(data: &[u8], kind: u32) -> (Vec<u8>, u32) {
     if kind == KIND_DOCX {
         let entries = zip_extract(data, MAX_ZIP_ENTRIES, MAX_UNCOMPRESSED);
         if entries_have_bomb(entries.as_slice()) {
@@ -256,7 +259,7 @@ fn convert_data(data: &[u8], kind: u32) -> (Vec<u8>, u32) {
 
 /// Human-readable one-line reason for a nonzero status.
 #[partial]
-fn status_reason(status: u32) -> Vec<u8> {
+pub fn status_reason(status: u32) -> Vec<u8> {
     if status == STATUS_ZIP_BOMB {
         return b"security: zip bomb rejected (expansion ratio > 100x or > 64 MB)".to_vec();
     }
@@ -275,7 +278,7 @@ fn status_reason(status: u32) -> Vec<u8> {
 /// Convert one file on disk. Returns (markdown, status).
 #[partial]
 #[unconfined]
-fn convert_file(path: &[u8]) -> (Vec<u8>, u32) {
+pub fn convert_file(path: &[u8]) -> (Vec<u8>, u32) {
     let name = path.to_vec();
     let kind = classify_ext(name.as_slice());
     if kind == KIND_OTHER {
@@ -311,6 +314,7 @@ fn main() -> ExitCode {
     let mut output_override: Option<Vec<u8>> = None;
     let mut batch_dir: Option<Vec<u8>> = None;
     let mut bench_iters: u32 = 0;
+    let mut mcp_mode = false;
 
     let mut i: usize = 1;
     while i < argv.len() {
@@ -320,8 +324,10 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         } else if eq_bytes(arg, b"-V") || eq_bytes(arg, b"--version") {
             let mut out = io::stdout();
-            let _ = out.write_all(b"markitdown_rattle 0.1.0 (Rattle + AnTT verified static ELF)\n");
+            let _ = out.write_all(b"markitdown_rattle 0.2.0 (Rattle + AnTT verified static ELF, MCP stdio)\n");
             return ExitCode::SUCCESS;
+        } else if eq_bytes(arg, b"--mcp") {
+            mcp_mode = true;
         } else if (eq_bytes(arg, b"-o") || eq_bytes(arg, b"--output")) && i + 1 < argv.len() {
             i = i + 1;
             output_override = Some(argv[i].clone());
@@ -340,6 +346,11 @@ fn main() -> ExitCode {
             input_path = Some(argv[i].clone());
         }
         i = i + 1;
+    }
+
+    // --mcp mode: JSON-RPC 2.0 Model Context Protocol stdio server.
+    if mcp_mode {
+        return mcp::run_mcp_stdio();
     }
 
     // --batch mode.
@@ -452,21 +463,14 @@ fn main() -> ExitCode {
 }
 
 /// Batch-convert every supported document in a directory (non-recursive).
+/// Returns (report_bytes, ok).
 #[partial]
 #[unconfined]
-fn run_batch(dir: &[u8]) -> ExitCode {
+pub fn run_batch_bytes(dir: &[u8]) -> (Vec<u8>, bool) {
     match String::from_utf8(dir.to_vec()) {
-        Err(_) => {
-            let mut err = io::stderr();
-            let _ = err.write_all(b"markitdown_rattle: invalid utf-8 batch directory\n");
-            return ExitCode::FAILURE;
-        }
+        Err(_) => (b"markitdown_rattle: invalid utf-8 batch directory\n".to_vec(), false),
         Ok(dir_str) => match fs::read_dir(dir_str) {
-            Err(_) => {
-                let mut err = io::stderr();
-                let _ = err.write_all(b"markitdown_rattle: error reading batch directory\n");
-                return ExitCode::FAILURE;
-            }
+            Err(_) => (b"markitdown_rattle: error reading batch directory\n".to_vec(), false),
             Ok(rd) => {
                 let mut rd = rd;
                 let mut converted: u32 = 0;
@@ -525,11 +529,25 @@ fn run_batch(dir: &[u8]) -> ExitCode {
                 push_bytes(&mut report, b" rejected, ");
                 push_u32(&mut report, skipped);
                 push_bytes(&mut report, b" skipped ====\n");
-                let mut out = io::stdout();
-                let _ = out.write_all(report.as_slice());
-                ExitCode::SUCCESS
+                (report, true)
             }
         },
+    }
+}
+
+/// Batch-convert every supported document in a directory (non-recursive).
+#[partial]
+#[unconfined]
+fn run_batch(dir: &[u8]) -> ExitCode {
+    let (report, ok) = run_batch_bytes(dir);
+    if ok {
+        let mut out = io::stdout();
+        let _ = out.write_all(report.as_slice());
+        ExitCode::SUCCESS
+    } else {
+        let mut err = io::stderr();
+        let _ = err.write_all(report.as_slice());
+        ExitCode::FAILURE
     }
 }
 

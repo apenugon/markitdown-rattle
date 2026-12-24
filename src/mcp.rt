@@ -1,0 +1,681 @@
+// Copyright 2026 apenugon / maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for
+//! `markitdown_rattle --mcp`.
+//!
+//! Drop-in, zero-Python replacement for Microsoft `markitdown-mcp`:
+//! - Newline-delimited JSON-RPC 2.0 over stdin/stdout (MCP `2024-11-05` / `2025-03-26`)
+//! - Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`
+//! - Exposes `convert_to_markdown` (`uri` file:// or local path, OR inline `data_base64` + `filename`)
+//!   and `convert_batch` (`directory`)
+//! - All conversions pass through the AnTT-proved zip-bomb & XXE guards in `markitdown_rattle_core`
+
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::string::String;
+use std::vec::Vec;
+
+use crate::util::{
+    eq_bytes, push_bytes, push_codepoint_utf8, slice_safe, starts_with, trim_bytes, usize_max,
+};
+use crate::{
+    classify_ext, convert_data, convert_file, run_batch_bytes, status_reason, KIND_OTHER,
+    STATUS_OK, STATUS_UNSUPPORTED,
+};
+
+// ===== JSON ESCAPING =====
+
+/// Append a JSON-quoted string (including surrounding `"` quotes) for `src`.
+#[partial]
+pub fn push_json_string(out: &mut Vec<u8>, src: &[u8]) {
+    out.push(b'"');
+    let mut i: usize = 0;
+    while i < src.len() {
+        let b = src[i];
+        if b == b'"' {
+            push_bytes(out, b"\\\"");
+        } else if b == b'\\' {
+            push_bytes(out, b"\\\\");
+        } else if b == b'\n' {
+            push_bytes(out, b"\\n");
+        } else if b == b'\r' {
+            push_bytes(out, b"\\r");
+        } else if b == b'\t' {
+            push_bytes(out, b"\\t");
+        } else if b == 0x08 {
+            push_bytes(out, b"\\b");
+        } else if b == 0x0C {
+            push_bytes(out, b"\\f");
+        } else if b < 0x20 {
+            push_bytes(out, b"\\u00");
+            out.push(hex_digit((b >> 4) & 0x0F));
+            out.push(hex_digit(b & 0x0F));
+        } else {
+            out.push(b);
+        }
+        i = i.saturating_add(1);
+    }
+    out.push(b'"');
+}
+
+#[partial]
+fn hex_digit(n: u8) -> u8 {
+    let v = n & 0x0F;
+    if v < 10 {
+        b'0'.saturating_add(v)
+    } else {
+        b'a'.saturating_add(v.saturating_sub(10))
+    }
+}
+
+#[partial]
+fn parse_hex_nibble(b: u8) -> u32 {
+    if b >= b'0' && b <= b'9' {
+        (b - b'0') as u32
+    } else if b >= b'a' && b <= b'f' {
+        (b - b'a') as u32 + 10
+    } else if b >= b'A' && b <= b'F' {
+        (b - b'A') as u32 + 10
+    } else {
+        255
+    }
+}
+
+// ===== DEPTH-AWARE JSON OBJECT FIELD EXTRACTOR =====
+
+#[partial]
+fn skip_ws(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() {
+        let b = s[i];
+        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+            i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Starting at an opening `"` at `s[pos]`, return the index immediately AFTER
+/// the closing `"`, or `s.len()` if unterminated.
+#[partial]
+fn skip_json_string(s: &[u8], pos: usize) -> usize {
+    if pos >= s.len() || s[pos] != b'"' {
+        return pos;
+    }
+    let mut i = pos.saturating_add(1);
+    while i < s.len() {
+        let b = s[i];
+        if b == b'\\' {
+            i = i.saturating_add(2);
+        } else if b == b'"' {
+            return i.saturating_add(1);
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+    s.len()
+}
+
+/// Skip a complete JSON value starting at `s[pos]` and return the index just after it.
+#[partial]
+fn skip_json_value(s: &[u8], pos: usize) -> usize {
+    let i = skip_ws(s, pos);
+    if i >= s.len() {
+        return s.len();
+    }
+    let b = s[i];
+    if b == b'"' {
+        return skip_json_string(s, i);
+    }
+    if b == b'{' || b == b'[' {
+        let mut depth: usize = 0;
+        let mut cur = i;
+        while cur < s.len() {
+            let c = s[cur];
+            if c == b'"' {
+                cur = skip_json_string(s, cur);
+                continue;
+            }
+            if c == b'{' || c == b'[' {
+                depth = depth.saturating_add(1);
+            } else if c == b'}' || c == b']' {
+                if depth <= 1 {
+                    return cur.saturating_add(1);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            cur = cur.saturating_add(1);
+        }
+        return s.len();
+    }
+    // Number, boolean, or null.
+    let mut cur = i;
+    while cur < s.len() {
+        let c = s[cur];
+        if c == b',' || c == b'}' || c == b']' || c == b' ' || c == b'\t' || c == b'\r' || c == b'\n'
+        {
+            break;
+        }
+        cur = cur.saturating_add(1);
+    }
+    cur
+}
+
+/// Unescape a JSON string literal slice `raw` (which must include leading and trailing `"`).
+#[partial]
+fn unescape_json_string(raw: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if raw.len() < 2 || raw[0] != b'"' {
+        return out;
+    }
+    let end = raw.len().saturating_sub(1);
+    let mut i: usize = 1;
+    while i < end && i < raw.len() {
+        let b = raw[i];
+        if b == b'\\' && i.saturating_add(1) < end && i.saturating_add(1) < raw.len() {
+            let esc = raw[i.saturating_add(1)];
+            if esc == b'"' {
+                out.push(b'"');
+                i = i.saturating_add(2);
+            } else if esc == b'\\' {
+                out.push(b'\\');
+                i = i.saturating_add(2);
+            } else if esc == b'/' {
+                out.push(b'/');
+                i = i.saturating_add(2);
+            } else if esc == b'n' {
+                out.push(b'\n');
+                i = i.saturating_add(2);
+            } else if esc == b'r' {
+                out.push(b'\r');
+                i = i.saturating_add(2);
+            } else if esc == b't' {
+                out.push(b'\t');
+                i = i.saturating_add(2);
+            } else if esc == b'b' {
+                out.push(0x08);
+                i = i.saturating_add(2);
+            } else if esc == b'f' {
+                out.push(0x0C);
+                i = i.saturating_add(2);
+            } else if esc == b'u' && i.saturating_add(5) < end && i.saturating_add(5) < raw.len() {
+                let d0 = parse_hex_nibble(raw[i.saturating_add(2)]);
+                let d1 = parse_hex_nibble(raw[i.saturating_add(3)]);
+                let d2 = parse_hex_nibble(raw[i.saturating_add(4)]);
+                let d3 = parse_hex_nibble(raw[i.saturating_add(5)]);
+                if d0 < 16 && d1 < 16 && d2 < 16 && d3 < 16 {
+                    let cp = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3;
+                    push_codepoint_utf8(&mut out, cp);
+                }
+                i = i.saturating_add(6);
+            } else {
+                out.push(esc);
+                i = i.saturating_add(2);
+            }
+        } else {
+            out.push(b);
+            i = i.saturating_add(1);
+        }
+    }
+    out
+}
+
+/// Locate the raw JSON value slice `(start, end)` for a direct top-level key
+/// `target_key` inside the JSON object `obj`. Returns `(usize_max(), 0)` if absent.
+#[partial]
+fn find_object_field_span(obj: &[u8], target_key: &[u8]) -> (usize, usize) {
+    let mut i = skip_ws(obj, 0);
+    if i >= obj.len() || obj[i] != b'{' {
+        return (usize_max(), 0);
+    }
+    i = i.saturating_add(1);
+    while i < obj.len() {
+        i = skip_ws(obj, i);
+        if i >= obj.len() || obj[i] == b'}' {
+            break;
+        }
+        if obj[i] == b',' {
+            i = i.saturating_add(1);
+            continue;
+        }
+        if obj[i] != b'"' {
+            break;
+        }
+        let key_end = skip_json_string(obj, i);
+        let key_raw = slice_safe(obj, i, key_end);
+        let key_unesc = unescape_json_string(key_raw);
+        i = skip_ws(obj, key_end);
+        if i >= obj.len() || obj[i] != b':' {
+            break;
+        }
+        let val_start = skip_ws(obj, i.saturating_add(1));
+        let val_end = skip_json_value(obj, val_start);
+        if eq_bytes(key_unesc.as_slice(), target_key) {
+            return (val_start, val_end);
+        }
+        i = val_end;
+    }
+    (usize_max(), 0)
+}
+
+/// Extract raw JSON bytes for a direct field of object `obj`.
+#[partial]
+fn json_get_raw(obj: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    let (s, e) = find_object_field_span(obj, key);
+    if s == usize_max() || e <= s || e > obj.len() {
+        return Option::None;
+    }
+    Option::Some(slice_safe(obj, s, e).to_vec())
+}
+
+/// Extract an unescaped string field of object `obj`.
+#[partial]
+fn json_get_string(obj: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    let (s, e) = find_object_field_span(obj, key);
+    if s == usize_max() || e <= s || e > obj.len() {
+        return Option::None;
+    }
+    let raw = slice_safe(obj, s, e);
+    if raw.len() < 2 || raw[0] != b'"' {
+        return Option::None;
+    }
+    Option::Some(unescape_json_string(raw))
+}
+
+// ===== URI & BASE64 DECODERS =====
+
+/// Convert a `file://` URI (with percent-encoding like `%20`) or plain path into a local path.
+#[partial]
+pub fn decode_file_uri(uri: &[u8]) -> Vec<u8> {
+    let body = if starts_with(uri, b"file://localhost/") {
+        slice_safe(uri, 16, uri.len())
+    } else if starts_with(uri, b"file://") {
+        slice_safe(uri, 7, uri.len())
+    } else {
+        return uri.to_vec();
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < body.len() {
+        if body[i] == b'%' && i.saturating_add(2) < body.len() {
+            let hi = parse_hex_nibble(body[i.saturating_add(1)]);
+            let lo = parse_hex_nibble(body[i.saturating_add(2)]);
+            if hi < 16 && lo < 16 {
+                let byte_val = ((hi << 4) | lo) & 0xFF;
+                out.push(if byte_val < 256 { byte_val as u8 } else { 0 });
+                i = i.saturating_add(3);
+                continue;
+            }
+        }
+        out.push(body[i]);
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+#[partial]
+fn base64_val(b: u8) -> u32 {
+    if b >= b'A' && b <= b'Z' {
+        (b - b'A') as u32
+    } else if b >= b'a' && b <= b'z' {
+        (b - b'a') as u32 + 26
+    } else if b >= b'0' && b <= b'9' {
+        (b - b'0') as u32 + 52
+    } else if b == b'+' || b == b'-' {
+        62
+    } else if b == b'/' || b == b'_' {
+        63
+    } else {
+        255
+    }
+}
+
+/// Decode standard or URL-safe base64 bytes, ignoring ASCII whitespace.
+#[partial]
+pub fn decode_base64(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut i: usize = 0;
+    while i < src.len() {
+        let b = src[i];
+        if b == b'=' {
+            break;
+        }
+        let v = base64_val(b);
+        if v < 64 {
+            buf = (buf << 6) | v;
+            bits = bits.saturating_add(6);
+            if bits >= 8 {
+                bits = bits.saturating_sub(8);
+                let shift = if bits < 32 { bits } else { 0 };
+                let byte_val = (buf >> shift) & 0xFF;
+                out.push(if byte_val < 256 { byte_val as u8 } else { 0 });
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+// ===== JSON-RPC 2.0 RESPONSE BUILDERS =====
+
+#[partial]
+fn make_result_response(id_raw: &[u8], result_json: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"{\"jsonrpc\":\"2.0\",\"id\":");
+    push_bytes(&mut out, id_raw);
+    push_bytes(&mut out, b",\"result\":");
+    push_bytes(&mut out, result_json);
+    push_bytes(&mut out, b"}");
+    out
+}
+
+#[partial]
+fn make_error_response(id_raw: &[u8], code_bytes: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"{\"jsonrpc\":\"2.0\",\"id\":");
+    push_bytes(&mut out, id_raw);
+    push_bytes(&mut out, b",\"error\":{\"code\":");
+    push_bytes(&mut out, code_bytes);
+    push_bytes(&mut out, b",\"message\":");
+    push_json_string(&mut out, msg);
+    push_bytes(&mut out, b"}}");
+    out
+}
+
+#[partial]
+fn make_tool_result(text: &[u8], is_error: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"{\"content\":[{\"type\":\"text\",\"text\":");
+    push_json_string(&mut out, text);
+    push_bytes(&mut out, b"}],\"isError\":");
+    if is_error {
+        push_bytes(&mut out, b"true");
+    } else {
+        push_bytes(&mut out, b"false");
+    }
+    push_bytes(&mut out, b"}");
+    out
+}
+
+#[partial]
+fn tools_list_json() -> Vec<u8> {
+    b"{\"tools\":[{\"name\":\"convert_to_markdown\",\"description\":\"Convert a local document (.docx, .xlsx, .pptx, .html, .htm, .csv, .tsv, .json, .pdf) or inline base64 payload into clean GitHub-Flavored Markdown in ~0.1 ms with AnTT-proved zip-bomb and XXE security rejection.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"uri\":{\"type\":\"string\",\"description\":\"file:// URI or local filesystem path to the document to convert.\"},\"data_base64\":{\"type\":\"string\",\"description\":\"Optional base64-encoded document bytes for inline conversion without touching disk.\"},\"filename\":{\"type\":\"string\",\"description\":\"Filename with extension (e.g. report.docx) used to detect format when data_base64 is supplied.\"}}}},{\"name\":\"convert_batch\",\"description\":\"Convert every supported document in a local directory to GitHub-Flavored Markdown in one call, rejecting zip bombs and XXE payloads safely.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"directory\":{\"type\":\"string\",\"description\":\"Path to the directory containing documents to convert.\"}},\"required\":[\"directory\"]}}]}".to_vec()
+}
+
+/// Handle a single `tools/call` params object and return the JSON `result` payload.
+#[partial]
+#[unconfined]
+fn handle_tool_call(params: &[u8]) -> (Vec<u8>, bool) {
+    let tool_name = match json_get_string(params, b"name") {
+        Option::Some(n) => n,
+        Option::None => return (b"missing params.name".to_vec(), false),
+    };
+    let args = match json_get_raw(params, b"arguments") {
+        Option::Some(a) => a,
+        Option::None => b"{}".to_vec(),
+    };
+
+    if eq_bytes(tool_name.as_slice(), b"convert_to_markdown") {
+        // Support inline base64 payload if provided.
+        match json_get_string(args.as_slice(), b"data_base64") {
+            Option::Some(b64) => {
+                let fname = match json_get_string(args.as_slice(), b"filename") {
+                    Option::Some(f) => f,
+                    Option::None => match json_get_string(args.as_slice(), b"uri") {
+                        Option::Some(u) => u,
+                        Option::None => Vec::new(),
+                    },
+                };
+                let kind = classify_ext(fname.as_slice());
+                if kind == KIND_OTHER {
+                    return (
+                        make_tool_result(status_reason(STATUS_UNSUPPORTED).as_slice(), true),
+                        true,
+                    );
+                }
+                let raw_bytes = decode_base64(b64.as_slice());
+                let (md, status) = convert_data(raw_bytes.as_slice(), kind);
+                if status == STATUS_OK {
+                    return (make_tool_result(md.as_slice(), false), true);
+                } else {
+                    return (make_tool_result(status_reason(status).as_slice(), true), true);
+                }
+            }
+            Option::None => {}
+        }
+
+        // Otherwise read from `uri` (or alias `path`).
+        let uri_opt = match json_get_string(args.as_slice(), b"uri") {
+            Option::Some(u) => Option::Some(u),
+            Option::None => json_get_string(args.as_slice(), b"path"),
+        };
+        match uri_opt {
+            Option::None => {
+                return (
+                    make_tool_result(
+                        b"error: provide either 'uri' (file:// or local path) or 'data_base64' + 'filename'",
+                        true,
+                    ),
+                    true,
+                );
+            }
+            Option::Some(uri) => {
+                if starts_with(uri.as_slice(), b"http://")
+                    || starts_with(uri.as_slice(), b"https://")
+                {
+                    return (
+                        make_tool_result(
+                            b"error: network URIs are disabled in offline static mode; pass a local file:// URI, path, or data_base64",
+                            true,
+                        ),
+                        true,
+                    );
+                }
+                let local_path = decode_file_uri(uri.as_slice());
+                let (md, status) = convert_file(local_path.as_slice());
+                if status == STATUS_OK {
+                    return (make_tool_result(md.as_slice(), false), true);
+                } else {
+                    return (make_tool_result(status_reason(status).as_slice(), true), true);
+                }
+            }
+        }
+    }
+
+    if eq_bytes(tool_name.as_slice(), b"convert_batch") {
+        let dir_opt = match json_get_string(args.as_slice(), b"directory") {
+            Option::Some(d) => Option::Some(d),
+            Option::None => json_get_string(args.as_slice(), b"path"),
+        };
+        match dir_opt {
+            Option::None => {
+                return (make_tool_result(b"error: missing 'directory' argument", true), true);
+            }
+            Option::Some(dir) => {
+                let local_dir = decode_file_uri(dir.as_slice());
+                let (report, ok) = run_batch_bytes(local_dir.as_slice());
+                return (make_tool_result(report.as_slice(), !ok), true);
+            }
+        }
+    }
+
+    (b"unknown tool".to_vec(), false)
+}
+
+/// Process one JSON-RPC 2.0 request line.
+/// Returns `Some(response_json_line)` for requests, or `None` for notifications / blank lines.
+#[partial]
+#[unconfined]
+pub fn handle_mcp_line(line: &[u8]) -> Option<Vec<u8>> {
+    let trimmed = trim_bytes(line);
+    if trimmed.len() == 0 {
+        return Option::None;
+    }
+    if trimmed[0] != b'{' {
+        return Option::Some(make_error_response(b"null", b"-32700", b"Parse error"));
+    }
+
+    let id_opt = json_get_raw(trimmed, b"id");
+    let method_opt = json_get_string(trimmed, b"method");
+
+    let method = match method_opt {
+        Option::Some(m) => m,
+        Option::None => {
+            // Response or malformed object without method.
+            match id_opt {
+                Option::Some(id_raw) => {
+                    return Option::Some(make_error_response(
+                        id_raw.as_slice(),
+                        b"-32600",
+                        b"Invalid Request: missing method",
+                    ));
+                }
+                Option::None => return Option::None,
+            }
+        }
+    };
+
+    // Notifications have no `id` (or start with `notifications/`): do not reply.
+    let id_raw = match id_opt {
+        Option::Some(r) => r,
+        Option::None => return Option::None,
+    };
+
+    if eq_bytes(method.as_slice(), b"initialize") {
+        let proto = match json_get_raw(trimmed, b"params") {
+            Option::Some(p) => match json_get_string(p.as_slice(), b"protocolVersion") {
+                Option::Some(v) => v,
+                Option::None => b"2024-11-05".to_vec(),
+            },
+            Option::None => b"2024-11-05".to_vec(),
+        };
+        let mut res: Vec<u8> = Vec::new();
+        push_bytes(&mut res, b"{\"protocolVersion\":");
+        push_json_string(&mut res, proto.as_slice());
+        push_bytes(
+            &mut res,
+            b",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"markitdown-rattle\",\"version\":\"0.2.0\"}}",
+        );
+        return Option::Some(make_result_response(id_raw.as_slice(), res.as_slice()));
+    }
+
+    if eq_bytes(method.as_slice(), b"ping") {
+        return Option::Some(make_result_response(id_raw.as_slice(), b"{}"));
+    }
+
+    if eq_bytes(method.as_slice(), b"tools/list") {
+        let tl = tools_list_json();
+        return Option::Some(make_result_response(id_raw.as_slice(), tl.as_slice()));
+    }
+
+    if eq_bytes(method.as_slice(), b"tools/call") {
+        let params = match json_get_raw(trimmed, b"params") {
+            Option::Some(p) => p,
+            Option::None => {
+                return Option::Some(make_error_response(
+                    id_raw.as_slice(),
+                    b"-32602",
+                    b"Invalid params",
+                ));
+            }
+        };
+        let (payload, ok) = handle_tool_call(params.as_slice());
+        if ok {
+            return Option::Some(make_result_response(id_raw.as_slice(), payload.as_slice()));
+        } else {
+            return Option::Some(make_error_response(
+                id_raw.as_slice(),
+                b"-32602",
+                payload.as_slice(),
+            ));
+        }
+    }
+
+    Option::Some(make_error_response(
+        id_raw.as_slice(),
+        b"-32601",
+        b"Method not found",
+    ))
+}
+
+/// Run the interactive stdio MCP server until stdin reaches EOF.
+#[partial]
+#[unconfined]
+pub fn run_mcp_stdio() -> ExitCode {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    loop {
+        let mut line = String::new();
+        match stdin.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let bytes = line.into_bytes();
+                match handle_mcp_line(bytes.as_slice()) {
+                    Option::Some(mut resp) => {
+                        resp.push(b'\n');
+                        if stdout.write_all(resp.as_slice()).is_err() {
+                            break;
+                        }
+                        let _ = stdout.flush();
+                    }
+                    Option::None => {}
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+// ===== MCP UNIT TESTS =====
+
+#[test]
+#[unconfined]
+fn test_mcp_initialize_and_tools_list() {
+    let init_req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}";
+    let resp = handle_mcp_line(init_req).unwrap();
+    let s = String::from_utf8(resp).unwrap();
+    assert!(s.contains("\"id\":1"), "id preserved");
+    assert!(s.contains("\"protocolVersion\":\"2025-03-26\""), "protocol version echoed");
+    assert!(s.contains("\"name\":\"markitdown-rattle\""), "server name present");
+
+    // Notification must produce no reply.
+    let notif = b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
+    assert!(handle_mcp_line(notif).is_none());
+
+    // tools/list returns convert_to_markdown and convert_batch.
+    let list_req = b"{\"jsonrpc\":\"2.0\",\"id\":\"req-2\",\"method\":\"tools/list\"}";
+    let list_resp = String::from_utf8(handle_mcp_line(list_req).unwrap()).unwrap();
+    assert!(list_resp.contains("\"id\":\"req-2\""), "string id preserved");
+    assert!(list_resp.contains("\"convert_to_markdown\""), "tool listed");
+    assert!(list_resp.contains("\"convert_batch\""), "batch tool listed");
+}
+
+#[test]
+#[unconfined]
+fn test_mcp_inline_base64_conversion_and_errors() {
+    // Base64 of "<h1>Hello</h1><p>MCP</p>" = "PGgxPkhlbGxvPC9oMT48cD5NQ1A8L3A+"
+    let req = b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"convert_to_markdown\",\"arguments\":{\"filename\":\"note.html\",\"data_base64\":\"PGgxPkhlbGxvPC9oMT48cD5NQ1A8L3A+\"}}}";
+    let resp = String::from_utf8(handle_mcp_line(req).unwrap()).unwrap();
+    assert!(resp.contains("# Hello"), "html heading converted");
+    assert!(resp.contains("MCP"), "paragraph converted");
+    assert!(resp.contains("\"isError\":false"), "not an error");
+
+    // Unknown method returns -32601.
+    let bad = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/bogus\"}";
+    let bad_resp = String::from_utf8(handle_mcp_line(bad).unwrap()).unwrap();
+    assert!(bad_resp.contains("-32601"), "method not found code");
+}
+
+#[test]
+#[unconfined]
+fn test_mcp_file_uri_decoding() {
+    let p = decode_file_uri(b"file:///tmp/my%20report%20%231.docx");
+    assert_eq!(p.as_slice(), b"/tmp/my report #1.docx");
+    let p2 = decode_file_uri(b"examples/quarterly_report.docx");
+    assert_eq!(p2.as_slice(), b"examples/quarterly_report.docx");
+}
