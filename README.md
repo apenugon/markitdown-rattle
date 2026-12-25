@@ -1,5 +1,7 @@
 # markitdown-rattle
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-apenugon-markitdown-rattle-6d88f720/badge.svg)](https://www.tensorblock.co/mcp/servers/github-apenugon-markitdown-rattle-6d88f720)
+
 **Zero-Python, formally verified `markitdown` & `markitdown-mcp` replacement** in one **399 KB** statically linked x86-64 Linux binary written in [Rattle](https://github.com/rattle-foundation/rattle) + AnTT.
 
 Convert **DOCX, XLSX, PPTX, HTML, CSV, TSV, JSON, and PDF** into clean GitHub-Flavored Markdown in **~0.1 ms** — either via CLI or as a **native `--mcp` Model Context Protocol stdio server** for Claude Desktop, Cursor, Windsurf, and AI coding agents — with a pure-Rattle ZIP + RFC 1951 DEFLATE (fixed & dynamic Huffman) decoder, zero Python/Node/C dependencies, and **AnTT-proved zip-bomb & XXE rejection** built into the core crate.
