@@ -25,6 +25,8 @@ chmod +x markitdown-rattle
 
 ```bash
 maraca install markitdown_rattle
+# or add the verified core crate with upstream cargo-rattle (built-in maraca index):
+cargo rattle add markitdown_rattle_core --index maraca
 markitdown_rattle examples/metrics.xlsx
 ```
 
