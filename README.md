@@ -4,6 +4,7 @@
 
 Convert **DOCX, XLSX, PPTX, HTML, CSV, TSV, JSON, and PDF** into clean GitHub-Flavored Markdown in **~0.1 ms** — either via CLI or as a **native `--mcp` Model Context Protocol stdio server** for Claude Desktop, Cursor, Windsurf, and AI coding agents — with a pure-Rattle ZIP + RFC 1951 DEFLATE (fixed & dynamic Huffman) decoder, zero Python/Node/C dependencies, and **AnTT-proved zip-bomb & XXE rejection** built into the core crate.
 
+[![Built with maraca](https://img.shields.io/badge/built%20with-maraca-f5b82e)](https://github.com/apenugon/maraca)
 [![maraca.dev markitdown_rattle_core proof](https://maraca.dev/badge/markitdown_rattle_core.svg)](https://maraca.dev/#/seeds/markitdown_rattle_core)
 [![maraca.dev markitdown_rattle_core couplet](https://maraca.dev/badge/markitdown_rattle_core-couplet.svg)](https://maraca.dev/#/seeds/markitdown_rattle_core)
 [![maraca.dev markitdown_rattle proof](https://maraca.dev/badge/markitdown_rattle.svg)](https://maraca.dev/#/seeds/markitdown_rattle)
